@@ -1,0 +1,17 @@
+# Swift / Xcode
+.build/
+.swiftpm/
+*.xcodeproj/
+*.xcworkspace/
+DerivedData/
+Package.resolved
+
+# Build outputs
+dist/
+*.app/
+*.dmg
+
+# macOS
+.DS_Store
+*.swp
+*~

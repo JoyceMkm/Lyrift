@@ -1,0 +1,67 @@
+import Foundation
+
+public enum PlaybackStatus: String, Codable, Equatable, Sendable {
+    case stopped
+    case playing
+    case paused
+}
+
+public struct PlaybackSnapshot: Equatable, Sendable {
+    public let status: PlaybackStatus
+    public let track: Track?
+    public let position: TimeInterval
+    public let capturedAt: Date
+    public let isSpotifyRunning: Bool
+
+    public init(
+        status: PlaybackStatus,
+        track: Track?,
+        position: TimeInterval,
+        capturedAt: Date = Date(),
+        isSpotifyRunning: Bool = true
+    ) {
+        self.status = status
+        self.track = track
+        self.position = max(0, position)
+        self.capturedAt = capturedAt
+        self.isSpotifyRunning = isSpotifyRunning
+    }
+
+    public static let idle = PlaybackSnapshot(
+        status: .stopped,
+        track: nil,
+        position: 0,
+        capturedAt: Date(),
+        isSpotifyRunning: false
+    )
+
+    /// Computes smoothly interpolated playback position at `now`.
+    public func interpolatedPosition(at now: Date = Date()) -> TimeInterval {
+        guard status == .playing else {
+            return position
+        }
+        let elapsed = max(0, now.timeIntervalSince(capturedAt))
+        let estimated = position + elapsed
+        if let duration = track?.duration, duration > 0 {
+            return min(duration, estimated)
+        }
+        return estimated
+    }
+}
+
+public enum SpotifyBridgeError: Error, Equatable, Sendable, LocalizedError {
+    case notRunning
+    case automationPermissionDenied
+    case scriptExecutionFailed(String)
+
+    public var errorDescription: String? {
+        switch self {
+        case .notRunning:
+            return "Spotify 未运行"
+        case .automationPermissionDenied:
+            return "需要「自动化」权限以读取 Spotify 进度。"
+        case .scriptExecutionFailed(let message):
+            return "Spotify 连接异常：\(message)"
+        }
+    }
+}
