@@ -1,0 +1,61 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    name: Build & Publish macOS Release
+    runs-on: macos-15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Show Swift toolchain
+        run: swift --version
+
+      - name: Run unit tests
+        run: swift test
+
+      - name: Build release DMG & checksums
+        env:
+          LYRIFT_ED25519_PRIVATE_KEY: ${{ secrets.LYRIFT_ED25519_PRIVATE_KEY }}
+          CODESIGN_IDENTITY: ${{ secrets.CODESIGN_IDENTITY || '-' }}
+        run: |
+          VERSION="${GITHUB_REF_NAME#v}"
+          ./scripts/build-release.sh "$VERSION" arm64
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          VERSION="${GITHUB_REF_NAME#v}"
+          DMG="dist/Lyrift-${VERSION}-arm64.dmg"
+          SHA="dist/Lyrift-${VERSION}-arm64.dmg.sha256"
+          SIG="dist/Lyrift-${VERSION}-arm64.dmg.sig"
+
+          if [[ ! -f "$DMG" || ! -f "$SHA" ]]; then
+            echo "Error: expected release artifacts ($DMG, $SHA) not found" >&2
+            exit 1
+          fi
+
+          ASSETS=("$DMG" "$SHA")
+          if [[ -f "$SIG" ]]; then
+            ASSETS+=("$SIG")
+          fi
+
+          EXTRA_FLAGS=()
+          if [[ "$GITHUB_REF_NAME" == *-* ]]; then
+            EXTRA_FLAGS+=("--prerelease")
+          fi
+
+          gh release create "$GITHUB_REF_NAME" \
+            "${ASSETS[@]}" \
+            --title "Lyrift ${GITHUB_REF_NAME}" \
+            --generate-notes \
+            "${EXTRA_FLAGS[@]}"
