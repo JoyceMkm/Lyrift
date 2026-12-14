@@ -46,7 +46,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         model.stop()
     }
 
-    /// Handles standard macOS shortcuts (`⌘,`, `⌘+`, `⌘-`, `⌘0`, `⌘W`) reliably even in an
+    /// Handles standard macOS shortcuts (`⌘,`, `⌘+`, `⌘-`, `⌘0`, `⌘1`–`⌘3`, `⌘W`) reliably even in an
     /// `LSUIElement` accessory app where no top application menu bar is shown.
     private func installLocalShortcutMonitor() {
         localKeyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
@@ -71,6 +71,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 case "0" where flags == .command:
                     self.model.resetFontSize()
                     return true
+                case "1" where flags == .command:
+                    if self.settingsController?.isKeyWindow == true {
+                        self.settingsController?.selectTab(.appearance)
+                        return true
+                    }
+                    return false
+                case "2" where flags == .command:
+                    if self.settingsController?.isKeyWindow == true {
+                        self.settingsController?.selectTab(.overlay)
+                        return true
+                    }
+                    return false
+                case "3" where flags == .command:
+                    if self.settingsController?.isKeyWindow == true {
+                        self.settingsController?.selectTab(.general)
+                        return true
+                    }
+                    return false
                 case "w" where flags == .command:
                     if self.settingsController?.isKeyWindow == true {
                         self.settingsController?.close()
