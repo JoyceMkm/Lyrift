@@ -30,6 +30,11 @@ let package = Package(
             name: "LyriftCoreTests",
             dependencies: ["LyriftCore"],
             path: "Tests/LyriftCoreTests"
+        ),
+        .testTarget(
+            name: "LyriftAppTests",
+            dependencies: ["LyriftCore", "LyriftApp"],
+            path: "Tests/LyriftAppTests"
         )
     ]
 )

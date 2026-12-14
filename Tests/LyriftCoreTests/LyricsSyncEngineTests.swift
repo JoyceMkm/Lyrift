@@ -49,7 +49,6 @@ final class LyricsSyncEngineTests: XCTestCase {
         XCTAssertNil(beforeOpening.currentIndex)
         XCTAssertNil(beforeOpening.currentLine)
         XCTAssertEqual(beforeOpening.nextLine?.text, "Immediate opening line")
-        XCTAssertEqual(beforeOpening.effectivePosition, -1.5, accuracy: 0.001)
         XCTAssertEqual(beforeOpening.nextTransitionTime ?? -1, 2.0, accuracy: 0.001)
 
         // At playback 2.0s with userOffset -2.0s, effectiveTime reaches 0.0s -> opening line activates.

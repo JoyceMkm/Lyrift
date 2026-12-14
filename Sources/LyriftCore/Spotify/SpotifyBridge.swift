@@ -216,7 +216,7 @@ public final class AppleScriptSpotifyBridge: SpotifyBridgeProtocol, Sendable {
     ///   queries only `{player state, id of current track, player position}` (3 Apple Events) and reuses
     ///   cached metadata.
     /// - Only fetches `{name, artist, album, duration}` when the track ID changed or is empty.
-    ///   Never fetches `artwork url` (always passes `artworkURL: nil`).
+    ///   Never fetches `artwork url`.
     public func fetchSnapshot(lastKnownTrack: Track?) async throws -> PlaybackSnapshot {
         guard isSpotifyRunning() else {
             cachedTrackLock.withLock { $0 = nil }
@@ -264,7 +264,7 @@ public final class AppleScriptSpotifyBridge: SpotifyBridgeProtocol, Sendable {
                 )
             }
 
-            // Full path: track changed or track ID is empty — fetch core metadata without artworkURL.
+            // Full path: track changed or track ID is empty — fetch core metadata.
             let name = stringValue(from: try client.getProperty(.trackName, targetPID: pid, timeout: timeout))
             let artist = stringValue(from: try client.getProperty(.trackArtist, targetPID: pid, timeout: timeout))
             let album = stringValue(from: try client.getProperty(.trackAlbum, targetPID: pid, timeout: timeout))
@@ -291,8 +291,7 @@ public final class AppleScriptSpotifyBridge: SpotifyBridgeProtocol, Sendable {
                 name: name,
                 artist: artist,
                 album: album,
-                duration: durationSeconds,
-                artworkURL: nil
+                duration: durationSeconds
             )
 
             cachedTrackLock.withLock { cached in
@@ -342,8 +341,7 @@ public final class AppleScriptSpotifyBridge: SpotifyBridgeProtocol, Sendable {
                     name: hint.name,
                     artist: hint.artist,
                     album: hint.album,
-                    duration: hint.duration,
-                    artworkURL: nil
+                    duration: hint.duration
                 )
                 cached = normalized
                 return normalized

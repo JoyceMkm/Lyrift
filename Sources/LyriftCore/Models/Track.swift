@@ -7,7 +7,6 @@ public struct Track: Codable, Equatable, Hashable, Sendable {
     public let artist: String
     public let album: String
     public let duration: TimeInterval
-    public let artworkURL: URL?
 
     private static let bracketNoiseRegex = try! NSRegularExpression(
         pattern: #"\s*[\(\[（【]\s*(?:\d{4}\s*(?:-\s*)?)?(?:(?:feat|ft)(?:\.|\b)|featuring\b|with\b|remaster(?:ed)?\b|live\b|acoustic\b|radio\s+edit\b|single\s+version\b|album\s+version\b|deluxe\b|bonus\s+track\b|explicit\b|clean\b|tv\s+size\b|original\s+(?:motion\s+picture\s+)?soundtrack\b|from\b)[^\)\]）】]*[\)\]）】]"#,
@@ -36,15 +35,13 @@ public struct Track: Codable, Equatable, Hashable, Sendable {
         name: String,
         artist: String,
         album: String = "",
-        duration: TimeInterval = 0,
-        artworkURL: URL? = nil
+        duration: TimeInterval = 0
     ) {
         self.id = id
         self.name = name
         self.artist = artist
         self.album = album
         self.duration = duration
-        self.artworkURL = artworkURL
     }
 
     public var displayTitle: String {

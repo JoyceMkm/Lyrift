@@ -51,6 +51,11 @@ cp "$ROOT_DIR/Resources/Info.plist" "$BUNDLE_DIR/Contents/Info.plist"
 if [[ -f "$ROOT_DIR/Resources/AppIcon.icns" ]]; then
     cp "$ROOT_DIR/Resources/AppIcon.icns" "$BUNDLE_DIR/Contents/Resources/AppIcon.icns"
 fi
+for lproj in "$ROOT_DIR"/Resources/*.lproj; do
+    if [[ -d "$lproj" ]]; then
+        cp -R "$lproj" "$BUNDLE_DIR/Contents/Resources/"
+    fi
+done
 chmod +x "$BUNDLE_DIR/Contents/MacOS/$APP_NAME"
 
 if [[ -n "$VERSION_INPUT" ]]; then

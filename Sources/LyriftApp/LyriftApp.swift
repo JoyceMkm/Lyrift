@@ -72,7 +72,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     self.model.resetFontSize()
                     return true
                 case "w" where flags == .command:
-                    if self.model.isSettingsWindowOpen {
+                    if self.settingsController?.isKeyWindow == true {
                         self.settingsController?.close()
                         return true
                     }
@@ -98,29 +98,5 @@ struct LyriftApp: App {
                 .accessibilityLabel("Lyrift")
         }
         .menuBarExtraStyle(.window)
-        .commands {
-            CommandGroup(replacing: .appSettings) {
-                Button("偏好设置…") {
-                    appDelegate.model.openSettingsWindow()
-                }
-                .keyboardShortcut(",", modifiers: .command)
-            }
-            CommandGroup(after: .toolbar) {
-                Button("放大歌词") {
-                    appDelegate.model.increaseFontSize()
-                }
-                .keyboardShortcut("+", modifiers: .command)
-
-                Button("缩小歌词") {
-                    appDelegate.model.decreaseFontSize()
-                }
-                .keyboardShortcut("-", modifiers: .command)
-
-                Button("重置字号") {
-                    appDelegate.model.resetFontSize()
-                }
-                .keyboardShortcut("0", modifiers: .command)
-            }
-        }
     }
 }

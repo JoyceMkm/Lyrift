@@ -12,6 +12,8 @@ struct MenuBarView: View {
                 updateAvailableBanner(release)
             } else if case let .installing(_, stage) = model.updateState {
                 updateProgressBanner(stage)
+            } else if case let .failed(message) = model.updateState {
+                updateFailedBanner(message)
             }
 
             if model.isAutomationPermissionDenied {
@@ -26,6 +28,10 @@ struct MenuBarView: View {
             }
 
             nowPlayingCard
+
+            if case let .failed(message) = model.lyricsState, model.snapshot.track != nil {
+                lyricsFailedBanner(message)
+            }
 
             if model.snapshot.track != nil {
                 lyricsSyncRow
@@ -59,25 +65,37 @@ struct MenuBarView: View {
                     .foregroundStyle(model.settings.isOverlayVisible ? Color.primary : Color.secondary)
             }
             .buttonStyle(.plain)
-            .help(model.settings.isOverlayVisible ? "隐藏悬浮歌词" : "显示悬浮歌词")
+            .help(model.settings.isOverlayVisible ? L10n.MenuBar.hideOverlayHelp : L10n.MenuBar.showOverlayHelp)
         }
     }
 
     private func updateAvailableBanner(_ release: ReleaseInfo) -> some View {
         HStack(spacing: 8) {
             VStack(alignment: .leading, spacing: 1) {
-                Text("发现新版本 \(release.tagName)")
+                Text(L10n.Update.newVersionFound(release.tagName))
                     .font(.system(size: 11.5, weight: .semibold))
-                Text("支持一键下载覆盖重启")
-                    .font(.system(size: 10))
-                    .foregroundStyle(.secondary)
+                Text(
+                    release.canAutoInstall
+                        ? L10n.Update.oneClickInstallSubtitle
+                        : L10n.Update.manualDownloadSubtitle
+                )
+                .font(.system(size: 10))
+                .foregroundStyle(.secondary)
             }
             Spacer()
-            Button("更新") {
-                model.installUpdate(release)
+            if release.canAutoInstall {
+                Button(L10n.Update.updateButton) {
+                    model.installUpdate(release)
+                }
+                .controlSize(.small)
+                .buttonStyle(.borderedProminent)
+            } else {
+                Button(L10n.Update.openReleasePageButton) {
+                    model.openReleasePage(release.htmlURL)
+                }
+                .controlSize(.small)
+                .buttonStyle(.bordered)
             }
-            .controlSize(.small)
-            .buttonStyle(.borderedProminent)
         }
         .padding(9)
         .background(Color.accentColor.opacity(0.10), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
@@ -100,34 +118,96 @@ struct MenuBarView: View {
         .background(Color.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
     }
 
+    private func updateFailedBanner(_ message: String) -> some View {
+        VStack(alignment: .leading, spacing: 7) {
+            Label(L10n.Update.updateFailedTitle, systemImage: "exclamationmark.triangle.fill")
+                .font(.system(size: 11.5, weight: .semibold))
+                .foregroundStyle(.red)
+            Text(message)
+                .font(.system(size: 10.5))
+                .foregroundStyle(.secondary)
+                .lineLimit(3)
+            HStack(spacing: 6) {
+                Button(L10n.MenuBar.retry) {
+                    model.checkForUpdates(silent: false)
+                }
+                .controlSize(.small)
+                .buttonStyle(.borderedProminent)
+
+                Button(L10n.Update.viewReleasePageButton) {
+                    model.openReleasesPage()
+                }
+                .controlSize(.small)
+                .buttonStyle(.bordered)
+
+                Spacer()
+
+                Button(L10n.MenuBar.dismiss) {
+                    model.dismissUpdateError()
+                }
+                .controlSize(.small)
+                .buttonStyle(.borderless)
+                .foregroundStyle(.secondary)
+            }
+        }
+        .padding(9)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Color.red.opacity(0.08), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+    }
+
+    private func lyricsFailedBanner(_ message: String) -> some View {
+        HStack(alignment: .center, spacing: 8) {
+            VStack(alignment: .leading, spacing: 2) {
+                Label(L10n.MenuBar.lyricsFailedBannerTitle, systemImage: "wifi.exclamationmark")
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(.orange)
+                if !message.isEmpty {
+                    Text(message)
+                        .font(.system(size: 10))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(2)
+                }
+            }
+            Spacer(minLength: 4)
+            Button(L10n.MenuBar.retry) {
+                model.reloadCurrentLyrics()
+            }
+            .controlSize(.small)
+            .buttonStyle(.bordered)
+        }
+        .padding(8)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Color.orange.opacity(0.09), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+    }
+
     private func stageDescription(_ stage: UpdateInstallStage) -> String {
         switch stage {
         case .downloading(let progress):
-            return "正在下载更新… \(Int((progress * 100).rounded()))%"
+            return L10n.Update.stageDownloading(Int((progress * 100).rounded()))
         case .verifying:
-            return "正在校验安装包…"
+            return L10n.Update.stageVerifying
         case .mounting:
-            return "正在解压安装包…"
+            return L10n.Update.stageMounting
         case .preparingSwap:
-            return "正在替换应用…"
+            return L10n.Update.stagePreparingSwap
         case .readyToRelaunch:
-            return "正在重启 Lyrift…"
+            return L10n.Update.stageReadyToRelaunch
         }
     }
 
     private var permissionBanner: some View {
         VStack(alignment: .leading, spacing: 7) {
-            Label("需要 Spotify 自动化权限", systemImage: "exclamationmark.triangle.fill")
+            Label(L10n.MenuBar.permissionTitle, systemImage: "exclamationmark.triangle.fill")
                 .font(.system(size: 11.5, weight: .semibold))
                 .foregroundStyle(.orange)
-            Text("用于读取播放进度及播控。")
+            Text(L10n.MenuBar.permissionSubtitle)
                 .font(.system(size: 11))
                 .foregroundStyle(.secondary)
             HStack(spacing: 6) {
-                Button("前往设置") { model.openAutomationSettings() }
+                Button(L10n.MenuBar.openSystemSettings) { model.openAutomationSettings() }
                     .controlSize(.small)
                     .buttonStyle(.borderedProminent)
-                Button("重试") { model.retryAutomationPermission() }
+                Button(L10n.MenuBar.retry) { model.retryAutomationPermission() }
                     .controlSize(.small)
                     .buttonStyle(.bordered)
             }
@@ -144,15 +224,15 @@ struct MenuBarView: View {
                     Text(track.name)
                         .font(.system(size: 13, weight: .semibold))
                         .lineLimit(1)
-                    Text(track.artist.isEmpty ? "未知歌手" : track.artist)
+                    Text(track.artist.isEmpty ? L10n.MenuBar.unknownArtist : track.artist)
                         .font(.system(size: 11))
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
                 } else {
-                    Text(model.snapshot.isSpotifyRunning ? "未在播放" : "Spotify 未运行")
+                    Text(model.snapshot.isSpotifyRunning ? L10n.MenuBar.notPlaying : L10n.MenuBar.spotifyNotRunning)
                         .font(.system(size: 12.5, weight: .medium))
                         .foregroundStyle(.secondary)
-                    Text("播放后自动同步歌词")
+                    Text(L10n.MenuBar.autoSyncHint)
                         .font(.system(size: 10.5))
                         .foregroundStyle(.tertiary)
                 }
@@ -187,31 +267,35 @@ struct MenuBarView: View {
             HStack(spacing: 4) {
                 Text(sourceLabel)
                     .font(.system(size: 11, weight: .medium))
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(isLyricsFailed ? Color.orange : Color.secondary)
                     .lineLimit(1)
 
-                Button {
-                    model.reloadCurrentLyrics()
-                } label: {
-                    Image(systemName: "arrow.clockwise")
-                        .font(.system(size: 10.5, weight: .medium))
-                        .foregroundStyle(.secondary)
+                if model.lyricsState != .notApplicable {
+                    Button {
+                        model.reloadCurrentLyrics()
+                    } label: {
+                        Image(systemName: "arrow.clockwise")
+                            .font(.system(size: 10.5, weight: .medium))
+                            .foregroundStyle(.secondary)
+                    }
+                    .buttonStyle(.plain)
+                    .help(L10n.MenuBar.reloadLyricsHelp)
                 }
-                .buttonStyle(.plain)
-                .help("重新匹配歌词")
             }
 
             Spacer()
 
-            HStack(spacing: 4) {
-                Button("-") { model.adjustOffset(by: -0.5) }
-                    .controlSize(.mini)
-                Button(formattedOffset(model.userOffset)) { model.resetOffset() }
-                    .controlSize(.mini)
-                    .font(.system(size: 10.5, weight: .medium, design: .monospaced))
-                    .help("点击归零")
-                Button("+") { model.adjustOffset(by: 0.5) }
-                    .controlSize(.mini)
+            if model.lyricsState != .notApplicable {
+                HStack(spacing: 4) {
+                    Button("-") { model.adjustOffset(by: -0.5) }
+                        .controlSize(.mini)
+                    Button(formattedOffset(model.userOffset)) { model.resetOffset() }
+                        .controlSize(.mini)
+                        .font(.system(size: 10.5, weight: .medium, design: .monospaced))
+                        .help(L10n.MenuBar.resetOffsetHelp)
+                    Button("+") { model.adjustOffset(by: 0.5) }
+                        .controlSize(.mini)
+                }
             }
         }
         .padding(.horizontal, 2)
@@ -220,7 +304,7 @@ struct MenuBarView: View {
     private var controlsBlock: some View {
         VStack(alignment: .leading, spacing: 8) {
             HStack {
-                Text("显示歌词")
+                Text(L10n.MenuBar.showLyrics)
                     .font(.system(size: 12))
                 Spacer()
                 Toggle("", isOn: $model.settings.isOverlayVisible)
@@ -231,9 +315,9 @@ struct MenuBarView: View {
 
             HStack(alignment: .center) {
                 VStack(alignment: .leading, spacing: 1) {
-                    Text("鼠标穿透")
+                    Text(L10n.MenuBar.clickThrough)
                         .font(.system(size: 12))
-                    Text("按住 ⌥ 可拖动")
+                    Text(L10n.MenuBar.holdOptionToDrag)
                         .font(.system(size: 10))
                         .foregroundStyle(.tertiary)
                 }
@@ -245,7 +329,7 @@ struct MenuBarView: View {
             }
 
             HStack {
-                Text("字号")
+                Text(L10n.MenuBar.fontSize)
                     .font(.system(size: 12))
                 Spacer()
                 HStack(spacing: 4) {
@@ -255,7 +339,7 @@ struct MenuBarView: View {
                         .controlSize(.mini)
                         .font(.system(size: 10.5, weight: .medium, design: .monospaced))
                         .frame(minWidth: 28)
-                        .help("重置字号 (⌘0)")
+                        .help(L10n.MenuBar.resetFontSizeHelp)
                     Button("A+") { model.increaseFontSize() }
                         .controlSize(.mini)
                 }
@@ -274,13 +358,13 @@ struct MenuBarView: View {
 
     private var footerRow: some View {
         HStack {
-            Button("居中") { model.resetOverlayPosition() }
+            Button(L10n.MenuBar.centerOverlay) { model.resetOverlayPosition() }
                 .buttonStyle(.borderless)
                 .font(.system(size: 11.5))
 
             Spacer()
 
-            Button("设置 ⌘,") { model.openSettingsWindow() }
+            Button(L10n.MenuBar.settingsShortcut) { model.openSettingsWindow() }
                 .buttonStyle(.borderless)
                 .font(.system(size: 11.5))
                 .keyboardShortcut(",", modifiers: .command)
@@ -288,11 +372,16 @@ struct MenuBarView: View {
             Text("·")
                 .foregroundStyle(.quaternary)
 
-            Button("退出") { NSApplication.shared.terminate(nil) }
+            Button(L10n.MenuBar.quit) { NSApplication.shared.terminate(nil) }
                 .buttonStyle(.borderless)
                 .font(.system(size: 11.5))
                 .foregroundStyle(.secondary)
         }
+    }
+
+    private var isLyricsFailed: Bool {
+        if case .failed = model.lyricsState { return true }
+        return false
     }
 
     private var statusColor: Color {
@@ -306,18 +395,28 @@ struct MenuBarView: View {
 
     private var sourceLabel: String {
         switch model.lyricsState {
-        case .idle: return "待机"
-        case .loading: return "搜索中…"
-        case .notFound: return "无歌词"
+        case .idle: return L10n.MenuBar.sourceIdle
+        case .loading: return L10n.MenuBar.sourceLoading
+        case .notFound: return L10n.MenuBar.sourceNotFound
+        case .failed: return L10n.MenuBar.sourceFailed
+        case .notApplicable:
+            let lower = model.snapshot.track?.id.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
+            if lower.hasPrefix("spotify:episode:") {
+                return L10n.MenuBar.sourcePodcast
+            }
+            if lower.hasPrefix("spotify:ad:") {
+                return L10n.MenuBar.sourceAdvertisement
+            }
+            return L10n.MenuBar.sourceNonMusic
         case .loaded(let doc, let fromCache):
             var parts = [doc.provider.displayName]
             if doc.kind == .instrumental {
-                parts.append("纯音乐")
+                parts.append(L10n.MenuBar.tagInstrumental)
             } else if doc.hasTranslation {
-                parts.append("双语")
+                parts.append(L10n.MenuBar.tagBilingual)
             }
             if fromCache {
-                parts.append("缓存")
+                parts.append(L10n.MenuBar.tagCached)
             }
             return parts.joined(separator: " · ")
         }

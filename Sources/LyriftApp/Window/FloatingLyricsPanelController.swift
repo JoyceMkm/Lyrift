@@ -31,14 +31,99 @@ final class FloatingLyricsPanel: NSPanel {
     }
 }
 
+/// Pure, testable state machine gating temporary `⌥ Option` interactive mode.
+///
+/// Prevents accidental popups during everyday `⌥` shortcuts (`⌥+←`, `⌥+Space`, `⌥+⌘+...`, typing accents)
+/// or when Spotify is closed/stopped, while remaining instantaneous when hovering over the lyrics pill.
+struct OptionInteractionGate: Equatable {
+    let holdThreshold: TimeInterval
+    let proximityPadding: CGFloat
+
+    private(set) var optionHeldSince: Date?
+    private(set) var isActive: Bool = false
+
+    init(holdThreshold: TimeInterval = 0.30, proximityPadding: CGFloat = 24) {
+        self.holdThreshold = holdThreshold
+        self.proximityPadding = proximityPadding
+    }
+
+    /// Requires pure `.option` with no `.command`, `.control`, or `.shift` modifiers held.
+    static func isPureOptionPressed(_ flags: NSEvent.ModifierFlags) -> Bool {
+        let relevant: NSEvent.ModifierFlags = [.option, .command, .control, .shift]
+        return flags.intersection(relevant) == .option
+    }
+
+    mutating func reset() {
+        optionHeldSince = nil
+        isActive = false
+    }
+
+    @discardableResult
+    mutating func evaluate(
+        flags: NSEvent.ModifierFlags,
+        mouseLocation: NSPoint,
+        pillScreenFrame: NSRect,
+        panelScreenFrame: NSRect,
+        baseOverlayVisible: Bool,
+        isClickThroughLocked: Bool,
+        isPointerPressed: Bool = false,
+        now: Date = Date()
+    ) -> Bool {
+        guard baseOverlayVisible,
+              isClickThroughLocked,
+              Self.isPureOptionPressed(flags)
+        else {
+            reset()
+            return false
+        }
+
+        if optionHeldSince == nil {
+            optionHeldSince = now
+        }
+
+        let paddedPill = pillScreenFrame.insetBy(dx: -proximityPadding, dy: -proximityPadding)
+        let paddedPanel = panelScreenFrame.insetBy(dx: -proximityPadding, dy: -proximityPadding)
+        let isNearPill = paddedPill.contains(mouseLocation)
+        let isInPanel = paddedPanel.contains(mouseLocation)
+
+        if isActive {
+            if isInPanel || isPointerPressed {
+                return true
+            }
+            isActive = false
+            return false
+        }
+
+        // Trigger 1: Immediate activation when pure ⌥ is pressed while pointer is inside/near the lyrics pill.
+        if isNearPill {
+            isActive = true
+            return true
+        }
+
+        // Trigger 2: Pure ⌥ held continuously for >= 300ms while pointer moves into the panel bounds.
+        if let heldSince = optionHeldSince,
+           now.timeIntervalSince(heldSince) >= holdThreshold,
+           isInPanel
+        {
+            isActive = true
+            return true
+        }
+
+        return false
+    }
+}
+
 @MainActor
 final class FloatingLyricsPanelController {
     private static let centerXKey = "com.lyrift.app.panel.centerX.v2"
     private static let bottomYKey = "com.lyrift.app.panel.bottomY.v2"
     private static let legacyOriginXKey = "com.lyrift.app.panel.originX"
     private static let legacyOriginYKey = "com.lyrift.app.panel.originY"
+    private static let positionSaveDebounceNanoseconds: UInt64 = 250_000_000
+    private static let optionPollInterval: TimeInterval = 0.08
 
     private let model: AppModel
+    private let userDefaults: UserDefaults
     private let panel: FloatingLyricsPanel
     private let hostingView: NSHostingView<FloatingLyricsView>
 
@@ -47,18 +132,31 @@ final class FloatingLyricsPanelController {
     private var anchorCenterX: CGFloat = 0
     private var anchorBottomY: CGFloat = 0
     private var isUpdatingFrameProgrammatically = false
+    private var measuredPillRectInPanel: CGRect?
+
+    private var optionGate = OptionInteractionGate()
+    private var optionVerificationTimer: Timer?
+
+    private var pendingPositionSaveTask: Task<Void, Never>?
+    private var hasPendingPositionSave = false
 
     private var moveObserver: NSObjectProtocol?
     private var screenChangeObserver: NSObjectProtocol?
+    private var appResignObserver: NSObjectProtocol?
+    private var workspaceActivateObserver: NSObjectProtocol?
     private var globalFlagsMonitor: Any?
     private var localFlagsMonitor: Any?
+    private var localMouseExitMonitor: Any?
 
-    init(model: AppModel) {
+    init(model: AppModel, userDefaults: UserDefaults = .standard) {
         self.model = model
-        let initialSize = Self.panelSize(for: model.settings)
-        let initialRect = NSRect(origin: .zero, size: initialSize)
+        self.userDefaults = userDefaults
 
+        let initialSize = Self.panelSize(for: model.settings, isInteractive: model.isInteractiveMode)
+        let initialRect = NSRect(origin: .zero, size: initialSize)
         self.panel = FloatingLyricsPanel(contentRect: initialRect)
+
+        // Create hostingView with an initially empty callback, then wire weak self below.
         self.hostingView = NSHostingView(rootView: FloatingLyricsView(model: model))
         // Critical: prevent SwiftUI intrinsic size changes (font, weight, lyric length) from
         // automatically resizing or shifting the NSPanel frame.
@@ -68,6 +166,9 @@ final class FloatingLyricsPanelController {
         self.hostingView.layer?.backgroundColor = NSColor.clear.cgColor
 
         panel.contentView = hostingView
+        hostingView.rootView = FloatingLyricsView(model: model) { [weak self] pillRect in
+            self?.measuredPillRectInPanel = pillRect
+        }
 
         restoreOrCenterPosition()
         applyWindowSettings()
@@ -76,6 +177,10 @@ final class FloatingLyricsPanelController {
     }
 
     func tearDown() {
+        flushPendingPositionSave()
+        stopOptionVerificationTimer()
+        optionGate.reset()
+
         if let moveObserver {
             NotificationCenter.default.removeObserver(moveObserver)
             self.moveObserver = nil
@@ -83,6 +188,14 @@ final class FloatingLyricsPanelController {
         if let screenChangeObserver {
             NotificationCenter.default.removeObserver(screenChangeObserver)
             self.screenChangeObserver = nil
+        }
+        if let appResignObserver {
+            NotificationCenter.default.removeObserver(appResignObserver)
+            self.appResignObserver = nil
+        }
+        if let workspaceActivateObserver {
+            NSWorkspace.shared.notificationCenter.removeObserver(workspaceActivateObserver)
+            self.workspaceActivateObserver = nil
         }
         if let globalFlagsMonitor {
             NSEvent.removeMonitor(globalFlagsMonitor)
@@ -92,24 +205,46 @@ final class FloatingLyricsPanelController {
             NSEvent.removeMonitor(localFlagsMonitor)
             self.localFlagsMonitor = nil
         }
+        if let localMouseExitMonitor {
+            NSEvent.removeMonitor(localMouseExitMonitor)
+            self.localMouseExitMonitor = nil
+        }
         panel.orderOut(nil)
     }
 
     func applyWindowSettings() {
         let settings = model.settings
 
-        panel.level = settings.showOverFullscreen ? .statusBar : .floating
-        panel.collectionBehavior = settings.showOverFullscreen
+        let targetLevel: NSWindow.Level = settings.showOverFullscreen ? .statusBar : .floating
+        if panel.level != targetLevel {
+            panel.level = targetLevel
+        }
+
+        let targetBehavior: NSWindow.CollectionBehavior = settings.showOverFullscreen
             ? [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle]
             : [.canJoinAllSpaces, .ignoresCycle]
+        if panel.collectionBehavior != targetBehavior {
+            panel.collectionBehavior = targetBehavior
+        }
 
-        applyAnchoredFrame(size: Self.panelSize(for: settings), display: true)
+        if !settings.isClickThroughLocked || !model.isBaseOverlayVisible {
+            resetOptionGate()
+        }
+
+        applyAnchoredFrame(
+            size: Self.panelSize(for: settings, isInteractive: model.isInteractiveMode),
+            display: true
+        )
         updateClickThrough()
         updateVisibility()
     }
 
     func updateClickThrough() {
         let interactive = model.isInteractiveMode
+        applyAnchoredFrame(
+            size: Self.panelSize(for: model.settings, isInteractive: interactive),
+            display: true
+        )
         panel.ignoresMouseEvents = !interactive
         panel.allowsKeyStatus = !model.settings.isClickThroughLocked
         panel.invalidateCursorRects(for: hostingView)
@@ -122,6 +257,7 @@ final class FloatingLyricsPanelController {
                 panel.orderFrontRegardless()
             }
         } else {
+            resetOptionGate()
             if panel.isVisible {
                 panel.orderOut(nil)
             }
@@ -129,32 +265,61 @@ final class FloatingLyricsPanelController {
     }
 
     func resetToDefaultPosition() {
-        let defaults = UserDefaults.standard
-        defaults.removeObject(forKey: Self.centerXKey)
-        defaults.removeObject(forKey: Self.bottomYKey)
-        defaults.removeObject(forKey: Self.legacyOriginXKey)
-        defaults.removeObject(forKey: Self.legacyOriginYKey)
+        pendingPositionSaveTask?.cancel()
+        pendingPositionSaveTask = nil
+        hasPendingPositionSave = false
+
+        userDefaults.removeObject(forKey: Self.centerXKey)
+        userDefaults.removeObject(forKey: Self.bottomYKey)
+        userDefaults.removeObject(forKey: Self.legacyOriginXKey)
+        userDefaults.removeObject(forKey: Self.legacyOriginYKey)
         centerNearBottomOfMainScreen()
     }
 
-    private static func panelSize(for settings: AppSettings) -> NSSize {
+    // MARK: - Sizing & Clamping
+
+    static func panelSize(for settings: AppSettings, isInteractive: Bool) -> NSSize {
         let width = CGFloat(settings.maxOverlayWidth) + 32
-        let height = max(210, CGFloat(settings.fontSize) * 4.4 + 98)
+        let fontSize = CGFloat(settings.fontSize)
+        let primaryHeight = fontSize * 2.35
+        let hasSecondary = settings.displayMode == .dualLine || settings.showTranslation
+        let secondaryHeight: CGFloat = hasSecondary ? (max(12, fontSize * 0.62) * 1.45 + 4) : 0
+        let pillPadding: CGFloat = settings.backdropStyle == .frostedPill ? 22 : 14
+        let outerPadding: CGFloat = 16
+        let controlBarAllowance: CGFloat = isInteractive ? 40 : 0
+        let minHeight: CGFloat = isInteractive ? 116 : 78
+        let height = ceil(max(minHeight, primaryHeight + secondaryHeight + pillPadding + outerPadding + controlBarAllowance))
         return NSSize(width: width, height: height)
     }
 
+    static func clampedAnchor(
+        centerX: CGFloat,
+        bottomY: CGFloat,
+        panelHeight: CGFloat,
+        bounds: NSRect
+    ) -> (centerX: CGFloat, bottomY: CGFloat) {
+        let horizontalPadding: CGFloat = 80
+        let clampedX = min(max(centerX, bounds.minX + horizontalPadding), bounds.maxX - horizontalPadding)
+        let minBottomY = bounds.minY - 12
+        let maxBottomY = max(minBottomY, bounds.maxY - panelHeight - 8)
+        let clampedY = min(max(bottomY, minBottomY), maxBottomY)
+        return (clampedX, clampedY)
+    }
+
     private func restoreOrCenterPosition() {
-        let defaults = UserDefaults.standard
-        if defaults.object(forKey: Self.centerXKey) != nil,
-           defaults.object(forKey: Self.bottomYKey) != nil
+        if userDefaults.object(forKey: Self.centerXKey) != nil,
+           userDefaults.object(forKey: Self.bottomYKey) != nil
         {
-            anchorCenterX = CGFloat(defaults.double(forKey: Self.centerXKey))
-            anchorBottomY = CGFloat(defaults.double(forKey: Self.bottomYKey))
-            applyAnchoredFrame(size: Self.panelSize(for: model.settings), display: false)
+            anchorCenterX = CGFloat(userDefaults.double(forKey: Self.centerXKey))
+            anchorBottomY = CGFloat(userDefaults.double(forKey: Self.bottomYKey))
+            applyAnchoredFrame(
+                size: Self.panelSize(for: model.settings, isInteractive: model.isInteractiveMode),
+                display: false
+            )
         } else {
             // Migrate cleanly to centered bottom default (avoids carrying over previously drifted v1 origin).
-            defaults.removeObject(forKey: Self.legacyOriginXKey)
-            defaults.removeObject(forKey: Self.legacyOriginYKey)
+            userDefaults.removeObject(forKey: Self.legacyOriginXKey)
+            userDefaults.removeObject(forKey: Self.legacyOriginYKey)
             centerNearBottomOfMainScreen()
         }
     }
@@ -164,11 +329,21 @@ final class FloatingLyricsPanelController {
         let visible = screen.visibleFrame
         anchorCenterX = visible.midX
         anchorBottomY = visible.minY + 24
-        applyAnchoredFrame(size: Self.panelSize(for: model.settings), display: true)
+        applyAnchoredFrame(
+            size: Self.panelSize(for: model.settings, isInteractive: model.isInteractiveMode),
+            display: true
+        )
     }
 
     private func applyAnchoredFrame(size: NSSize, display: Bool) {
-        let clamped = clampedAnchor(centerX: anchorCenterX, bottomY: anchorBottomY)
+        // Reserve full interactive height when clamping so the interactiveControlBar never clips
+        // behind the macOS menu bar or notch when toggled near the top edge of a screen.
+        let interactiveHeight = Self.panelSize(for: model.settings, isInteractive: true).height
+        let clamped = clampedAnchorOnAvailableScreens(
+            centerX: anchorCenterX,
+            bottomY: anchorBottomY,
+            panelHeight: max(size.height, interactiveHeight)
+        )
         anchorCenterX = clamped.centerX
         anchorBottomY = clamped.bottomY
 
@@ -192,19 +367,122 @@ final class FloatingLyricsPanelController {
         isUpdatingFrameProgrammatically = false
     }
 
-    private func clampedAnchor(centerX: CGFloat, bottomY: CGFloat) -> (centerX: CGFloat, bottomY: CGFloat) {
+    private func clampedAnchorOnAvailableScreens(
+        centerX: CGFloat,
+        bottomY: CGFloat,
+        panelHeight: CGFloat
+    ) -> (centerX: CGFloat, bottomY: CGFloat) {
         let screens = NSScreen.screens
         guard !screens.isEmpty else { return (centerX, bottomY) }
 
         let probe = NSPoint(x: centerX, y: bottomY + 40)
         let targetScreen = screens.first(where: { $0.frame.contains(probe) }) ?? NSScreen.main ?? screens[0]
-        let bounds = targetScreen.visibleFrame
+        return Self.clampedAnchor(
+            centerX: centerX,
+            bottomY: bottomY,
+            panelHeight: panelHeight,
+            bounds: targetScreen.visibleFrame
+        )
+    }
 
-        // Symmetric clamping around centerX so resizing never introduces directional bias.
-        let horizontalPadding: CGFloat = 80
-        let clampedX = min(max(centerX, bounds.minX + horizontalPadding), bounds.maxX - horizontalPadding)
-        let clampedY = min(max(bottomY, bounds.minY - 12), bounds.maxY - 90)
-        return (clampedX, clampedY)
+    // MARK: - Debounced Position Persistence
+
+    private func scheduleDebouncedPositionSave() {
+        hasPendingPositionSave = true
+        pendingPositionSaveTask?.cancel()
+        pendingPositionSaveTask = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: Self.positionSaveDebounceNanoseconds)
+            guard !Task.isCancelled else { return }
+            self?.flushPendingPositionSave()
+        }
+    }
+
+    private func flushPendingPositionSave() {
+        pendingPositionSaveTask?.cancel()
+        pendingPositionSaveTask = nil
+        guard hasPendingPositionSave else { return }
+        hasPendingPositionSave = false
+        userDefaults.set(Double(anchorCenterX), forKey: Self.centerXKey)
+        userDefaults.set(Double(anchorBottomY), forKey: Self.bottomYKey)
+    }
+
+    // MARK: - Option Interaction Gating & Secure Input Safety
+
+    private func currentPillScreenFrame() -> NSRect {
+        let panelFrame = panel.frame
+        if let localRect = measuredPillRectInPanel,
+           localRect.width > 10,
+           localRect.height > 10
+        {
+            // SwiftUI coordinate space origin is top-left; AppKit screen coordinates are bottom-left.
+            return NSRect(
+                x: panelFrame.minX + localRect.minX,
+                y: panelFrame.maxY - localRect.maxY,
+                width: localRect.width,
+                height: localRect.height
+            )
+        }
+        // Fallback: tight lower pill portion of the panel frame.
+        let controlReserve: CGFloat = model.isInteractiveMode ? 36 : 0
+        return NSRect(
+            x: panelFrame.minX + 12,
+            y: panelFrame.minY + 8,
+            width: max(40, panelFrame.width - 24),
+            height: max(40, panelFrame.height - controlReserve - 8)
+        )
+    }
+
+    private func handleModifierFlagsUpdate(_ flags: NSEvent.ModifierFlags) {
+        let isActive = optionGate.evaluate(
+            flags: flags,
+            mouseLocation: NSEvent.mouseLocation,
+            pillScreenFrame: currentPillScreenFrame(),
+            panelScreenFrame: panel.frame,
+            baseOverlayVisible: model.isBaseOverlayVisible,
+            isClickThroughLocked: model.settings.isClickThroughLocked,
+            isPointerPressed: NSEvent.pressedMouseButtons != 0
+        )
+
+        if model.isOptionKeyPressed != isActive {
+            model.isOptionKeyPressed = isActive
+        }
+
+        // Poll modifier flags & cursor ONLY while pure Option is actively held or interactive mode is active.
+        // Costs 0 CPU/wakeups at idle and guarantees Secure Input fields can never leave Option stuck true.
+        if optionGate.optionHeldSince != nil || model.isOptionKeyPressed {
+            startOptionVerificationTimer()
+        } else {
+            stopOptionVerificationTimer()
+        }
+    }
+
+    private func verifyLiveOptionState() {
+        handleModifierFlagsUpdate(NSEvent.modifierFlags)
+    }
+
+    private func resetOptionGate() {
+        optionGate.reset()
+        stopOptionVerificationTimer()
+        if model.isOptionKeyPressed {
+            model.isOptionKeyPressed = false
+        }
+    }
+
+    private func startOptionVerificationTimer() {
+        guard optionVerificationTimer == nil else { return }
+        let timer = Timer(timeInterval: Self.optionPollInterval, repeats: true) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.verifyLiveOptionState()
+            }
+        }
+        timer.tolerance = 0.02
+        RunLoop.main.add(timer, forMode: .common)
+        optionVerificationTimer = timer
+    }
+
+    private func stopOptionVerificationTimer() {
+        optionVerificationTimer?.invalidate()
+        optionVerificationTimer = nil
     }
 
     private func installObservers() {
@@ -218,8 +496,7 @@ final class FloatingLyricsPanelController {
                 let frame = self.panel.frame
                 self.anchorCenterX = frame.midX
                 self.anchorBottomY = frame.minY
-                UserDefaults.standard.set(Double(self.anchorCenterX), forKey: Self.centerXKey)
-                UserDefaults.standard.set(Double(self.anchorBottomY), forKey: Self.bottomYKey)
+                self.scheduleDebouncedPositionSave()
             }
         }
 
@@ -230,21 +507,51 @@ final class FloatingLyricsPanelController {
         ) { [weak self] _ in
             MainActor.assumeIsolated {
                 guard let self else { return }
-                self.applyAnchoredFrame(size: Self.panelSize(for: self.model.settings), display: true)
+                self.applyAnchoredFrame(
+                    size: Self.panelSize(for: self.model.settings, isInteractive: self.model.isInteractiveMode),
+                    display: true
+                )
+            }
+        }
+
+        appResignObserver = NotificationCenter.default.addObserver(
+            forName: NSApplication.didResignActiveNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.verifyLiveOptionState()
+            }
+        }
+
+        workspaceActivateObserver = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.didActivateApplicationNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.verifyLiveOptionState()
             }
         }
 
         globalFlagsMonitor = NSEvent.addGlobalMonitorForEvents(matching: .flagsChanged) { [weak self] event in
-            let optionDown = event.modifierFlags.contains(.option)
+            let flags = event.modifierFlags
             Task { @MainActor [weak self] in
-                self?.model.isOptionKeyPressed = optionDown
+                self?.handleModifierFlagsUpdate(flags)
             }
         }
 
         localFlagsMonitor = NSEvent.addLocalMonitorForEvents(matching: .flagsChanged) { [weak self] event in
-            let optionDown = event.modifierFlags.contains(.option)
+            let flags = event.modifierFlags
             Task { @MainActor [weak self] in
-                self?.model.isOptionKeyPressed = optionDown
+                self?.handleModifierFlagsUpdate(flags)
+            }
+            return event
+        }
+
+        localMouseExitMonitor = NSEvent.addLocalMonitorForEvents(matching: .mouseExited) { [weak self] event in
+            Task { @MainActor [weak self] in
+                self?.verifyLiveOptionState()
             }
             return event
         }

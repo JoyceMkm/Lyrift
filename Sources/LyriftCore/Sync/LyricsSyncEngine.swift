@@ -6,7 +6,6 @@ public struct SyncedLyricsFrame: Equatable, Sendable {
     public let nextLine: LyricLine?
     /// Normalized progress `[0, 1]` through `currentLine` until `nextLine` (or track end).
     public let lineProgress: Double
-    public let effectivePosition: TimeInterval
     /// Exact playback position (`nextLineTime - document.lrcOffset - userOffset`) when the next lyric line begins,
     /// enabling event-driven UI scheduling instead of high-frequency polling.
     public let nextTransitionTime: TimeInterval?
@@ -16,14 +15,12 @@ public struct SyncedLyricsFrame: Equatable, Sendable {
         currentLine: LyricLine?,
         nextLine: LyricLine?,
         lineProgress: Double,
-        effectivePosition: TimeInterval,
         nextTransitionTime: TimeInterval? = nil
     ) {
         self.currentIndex = currentIndex
         self.currentLine = currentLine
         self.nextLine = nextLine
         self.lineProgress = min(1, max(0, lineProgress))
-        self.effectivePosition = effectivePosition
         self.nextTransitionTime = nextTransitionTime
     }
 
@@ -32,7 +29,6 @@ public struct SyncedLyricsFrame: Equatable, Sendable {
         currentLine: nil,
         nextLine: nil,
         lineProgress: 0,
-        effectivePosition: 0,
         nextTransitionTime: nil
     )
 }
@@ -60,7 +56,6 @@ public enum LyricsSyncEngine {
                 currentLine: nil,
                 nextLine: nil,
                 lineProgress: 0,
-                effectivePosition: effectiveTime,
                 nextTransitionTime: nil
             )
         }
@@ -75,7 +70,6 @@ public enum LyricsSyncEngine {
                 currentLine: nil,
                 nextLine: nextNonEmptyLine(in: lines, startingAt: 0),
                 lineProgress: 0,
-                effectivePosition: effectiveTime,
                 nextTransitionTime: nextTransition
             )
         }
@@ -122,7 +116,6 @@ public enum LyricsSyncEngine {
             currentLine: current,
             nextLine: next,
             lineProgress: progress,
-            effectivePosition: effectiveTime,
             nextTransitionTime: nextTransition
         )
     }

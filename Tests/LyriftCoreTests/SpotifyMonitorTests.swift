@@ -366,7 +366,7 @@ final class SpotifyMonitorTests: XCTestCase {
         album: String = "Album A",
         duration: TimeInterval = 200
     ) -> Track {
-        Track(id: id, name: name, artist: artist, album: album, duration: duration, artworkURL: nil)
+        Track(id: id, name: name, artist: artist, album: album, duration: duration)
     }
 
     // MARK: - Monitor Tests
@@ -716,7 +716,7 @@ final class SpotifyMonitorTests: XCTestCase {
         let bridge = MockSpotifyBridge()
         let distCenter = NotificationCenter()
 
-        let emptyIDTrack = Track(id: "", name: "First Local File", artist: "A", album: "", duration: 120, artworkURL: nil)
+        let emptyIDTrack = Track(id: "", name: "First Local File", artist: "A", album: "", duration: 120)
         let initial = PlaybackSnapshot(status: .playing, track: emptyIDTrack, position: 45.0, isSpotifyRunning: true)
         bridge.setSnapshot(initial)
 
@@ -764,7 +764,6 @@ final class SpotifyMonitorTests: XCTestCase {
             return nil
         }.first
         XCTAssertEqual(secondSnap?.position ?? -1, 0, accuracy: 0.001, "Empty trackID must not inherit previous empty-ID track's position")
-        XCTAssertNil(secondSnap?.track?.artworkURL)
     }
 
     func testPlaybackControlsErrorPropagationAndQuickConfirmation() async {
@@ -937,7 +936,6 @@ final class SpotifyMonitorTests: XCTestCase {
         XCTAssertEqual(first.track?.artist, "Artist One")
         XCTAssertEqual(first.track?.album, "Album One")
         XCTAssertEqual(first.track?.duration ?? 0, 210.0, accuracy: 0.001)
-        XCTAssertNil(first.track?.artworkURL)
         XCTAssertEqual(first.position, 12.5, accuracy: 0.001)
         XCTAssertEqual(
             client.queriedProperties,
@@ -963,7 +961,6 @@ final class SpotifyMonitorTests: XCTestCase {
         let third = try await bridge.fetchSnapshot()
         XCTAssertEqual(third.track?.id, "spotify:track:def")
         XCTAssertEqual(third.track?.name, "Second Track")
-        XCTAssertNil(third.track?.artworkURL)
         XCTAssertEqual(
             client.queriedProperties,
             [.playerState, .trackID, .trackName, .trackArtist, .trackAlbum, .trackDuration, .playerPosition]
@@ -1002,14 +999,12 @@ final class SpotifyMonitorTests: XCTestCase {
             name: "Hinted Track",
             artist: "Hinted Artist",
             album: "Hinted Album",
-            duration: 195.0,
-            artworkURL: URL(string: "https://example.com/cover.jpg")
+            duration: 195.0
         )
 
         let snapshot = try await bridge.fetchSnapshot(lastKnownTrack: hint)
         XCTAssertEqual(snapshot.track?.id, "spotify:track:hint")
         XCTAssertEqual(snapshot.track?.name, "Hinted Track")
-        XCTAssertNil(snapshot.track?.artworkURL, "Bridge should always strip unused artworkURL")
         XCTAssertEqual(snapshot.position, 33.0, accuracy: 0.001)
         XCTAssertEqual(client.queriedProperties, [.playerState, .trackID, .playerPosition])
     }
