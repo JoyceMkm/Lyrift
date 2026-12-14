@@ -204,30 +204,36 @@ private final class AppMockURLProtocol: URLProtocol, @unchecked Sendable {
 
 @MainActor
 final class AppModelTests: XCTestCase {
-    private var tempDirs: [URL] = []
-    private var suiteNames: [String] = []
-    private var urlTokens: [String] = []
+    private struct TrackedResources: Sendable {
+        var tempDirs: [URL] = []
+        var suiteNames: [String] = []
+        var urlTokens: [String] = []
+    }
 
-    override func tearDown() async throws {
+    private nonisolated let trackedResources = OSAllocatedUnfairLock(initialState: TrackedResources())
+
+    nonisolated override func tearDown() {
         L10n.overrideLanguage = nil
-        for token in urlTokens {
+        let resources = trackedResources.withLock { state -> TrackedResources in
+            let drained = state
+            state = TrackedResources()
+            return drained
+        }
+        for token in resources.urlTokens {
             AppMockURLProtocol.unregister(token: token)
         }
-        urlTokens.removeAll()
-        for suite in suiteNames {
+        for suite in resources.suiteNames {
             UserDefaults(suiteName: suite)?.removePersistentDomain(forName: suite)
         }
-        suiteNames.removeAll()
-        for dir in tempDirs {
+        for dir in resources.tempDirs {
             try? FileManager.default.removeItem(at: dir)
         }
-        tempDirs.removeAll()
-        try await super.tearDown()
+        super.tearDown()
     }
 
     private func makeIsolatedDefaults() -> UserDefaults {
         let name = "com.lyrift.tests.\(UUID().uuidString)"
-        suiteNames.append(name)
+        trackedResources.withLock { $0.suiteNames.append(name) }
         let defaults = UserDefaults(suiteName: name)!
         defaults.removePersistentDomain(forName: name)
         return defaults
@@ -237,7 +243,7 @@ final class AppModelTests: XCTestCase {
         let dir = FileManager.default.temporaryDirectory
             .appendingPathComponent("lyrift-app-tests-\(UUID().uuidString)", isDirectory: true)
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        tempDirs.append(dir)
+        trackedResources.withLock { $0.tempDirs.append(dir) }
         return dir
     }
 
@@ -253,7 +259,7 @@ final class AppModelTests: XCTestCase {
         handler: @escaping @Sendable (URLRequest) throws -> (HTTPURLResponse, Data)
     ) -> URLSession {
         let token = UUID().uuidString
-        urlTokens.append(token)
+        trackedResources.withLock { $0.urlTokens.append(token) }
         AppMockURLProtocol.register(token: token, handler: handler)
         return AppMockURLProtocol.makeSession(token: token)
     }
