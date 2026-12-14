@@ -22,8 +22,8 @@ public enum LyricsProviderID: String, Codable, Equatable, Sendable, CaseIterable
 
     public var displayName: String {
         switch self {
-        case .lrclib: return "LRCLIB"
-        case .netease: return "网易云音乐"
+        case .lrclib: return L10n.Models.providerLRCLIBName
+        case .netease: return L10n.Models.providerNetEaseName
         }
     }
 }

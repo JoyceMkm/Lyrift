@@ -4,6 +4,11 @@
 <dict>
     <key>CFBundleDevelopmentRegion</key>
     <string>en</string>
+    <key>CFBundleLocalizations</key>
+    <array>
+        <string>en</string>
+        <string>zh-Hans</string>
+    </array>
     <key>CFBundleDisplayName</key>
     <string>Lyrift</string>
     <key>CFBundleExecutable</key>
@@ -29,7 +34,7 @@
     <key>LSUIElement</key>
     <true/>
     <key>NSAppleEventsUsageDescription</key>
-    <string>Lyrift 需要与 Spotify 通信，以获取当前播放进度、同步歌词并提供基础播控。</string>
+    <string>Lyrift communicates with Spotify to read playback progress, synchronize lyrics, and provide playback controls.</string>
     <key>NSHighResolutionCapable</key>
     <true/>
     <key>NSPrincipalClass</key>

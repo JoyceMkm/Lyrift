@@ -57,11 +57,11 @@ public enum SpotifyBridgeError: Error, Equatable, Sendable, LocalizedError {
     public var errorDescription: String? {
         switch self {
         case .notRunning:
-            return "Spotify 未运行"
+            return L10n.Errors.spotifyNotRunning
         case .automationPermissionDenied:
-            return "需要「自动化」权限以读取 Spotify 进度。"
+            return L10n.Errors.automationPermissionDenied
         case .scriptExecutionFailed(let message):
-            return "Spotify 连接异常：\(message)"
+            return L10n.Errors.spotifyConnectionError(message)
         }
     }
 }

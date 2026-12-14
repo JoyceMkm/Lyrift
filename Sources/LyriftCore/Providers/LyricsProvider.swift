@@ -13,14 +13,11 @@ public enum LyricsProviderError: Error, LocalizedError, Equatable, Sendable {
     public var errorDescription: String? {
         switch self {
         case let .httpError(provider, statusCode):
-            return "\(provider.displayName) HTTP \(statusCode)"
+            return L10n.Errors.providerHTTPError(provider: provider.displayName, statusCode: statusCode)
         case let .apiError(provider, code, message):
-            if let message, !message.isEmpty {
-                return "\(provider.displayName) API 错误 (\(code)): \(message)"
-            }
-            return "\(provider.displayName) API 错误 (\(code))"
+            return L10n.Errors.providerAPIError(provider: provider.displayName, code: code, message: message)
         case let .invalidResponse(provider):
-            return "\(provider.displayName) 返回了无效响应"
+            return L10n.Errors.providerInvalidResponse(provider: provider.displayName)
         }
     }
 }

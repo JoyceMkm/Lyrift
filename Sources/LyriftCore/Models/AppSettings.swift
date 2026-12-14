@@ -1,4 +1,5 @@
 import Foundation
+import OSLog
 
 public enum LyricsDisplayMode: String, Codable, CaseIterable, Sendable, Identifiable {
     case dualLine
@@ -8,8 +9,8 @@ public enum LyricsDisplayMode: String, Codable, CaseIterable, Sendable, Identifi
 
     public var title: String {
         switch self {
-        case .dualLine: return "双行"
-        case .singleLine: return "单行"
+        case .dualLine: return L10n.Models.displayModeDualLine
+        case .singleLine: return L10n.Models.displayModeSingleLine
         }
     }
 }
@@ -22,8 +23,8 @@ public enum BackdropStyle: String, Codable, CaseIterable, Sendable, Identifiable
 
     public var title: String {
         switch self {
-        case .frostedPill: return "毛玻璃"
-        case .shadowTextOnly: return "无背景"
+        case .frostedPill: return L10n.Models.backdropFrostedPill
+        case .shadowTextOnly: return L10n.Models.backdropShadowTextOnly
         }
     }
 }
@@ -37,9 +38,9 @@ public enum TextEffectStyle: String, Codable, CaseIterable, Sendable, Identifiab
 
     public var title: String {
         switch self {
-        case .none: return "无"
-        case .softShadow: return "轻阴影"
-        case .crispOutline: return "细描边"
+        case .none: return L10n.Models.textEffectNone
+        case .softShadow: return L10n.Models.textEffectSoftShadow
+        case .crispOutline: return L10n.Models.textEffectCrispOutline
         }
     }
 }
@@ -53,9 +54,9 @@ public enum ProviderPreference: String, Codable, CaseIterable, Sendable, Identif
 
     public var title: String {
         switch self {
-        case .auto: return "自动（LRCLIB 优先）"
-        case .neteaseFirst: return "网易云优先"
-        case .lrclibOnly: return "仅 LRCLIB"
+        case .auto: return L10n.Models.providerAuto
+        case .neteaseFirst: return L10n.Models.providerNetEaseFirst
+        case .lrclibOnly: return L10n.Models.providerLRCLIBOnly
         }
     }
 
@@ -79,11 +80,11 @@ public enum LyricsFontFamily: String, Codable, CaseIterable, Sendable, Identifia
 
     public var title: String {
         switch self {
-        case .rounded: return "圆体"
-        case .system: return "系统默认"
-        case .pingFang: return "苹方"
-        case .serif: return "衬线"
-        case .monospaced: return "等宽"
+        case .rounded: return L10n.Models.fontRounded
+        case .system: return L10n.Models.fontSystem
+        case .pingFang: return L10n.Models.fontPingFang
+        case .serif: return L10n.Models.fontSerif
+        case .monospaced: return L10n.Models.fontMonospaced
         }
     }
 }
@@ -98,10 +99,10 @@ public enum LyricsFontWeight: String, Codable, CaseIterable, Sendable, Identifia
 
     public var title: String {
         switch self {
-        case .regular: return "常规"
-        case .medium: return "中等"
-        case .semibold: return "半粗"
-        case .bold: return "粗体"
+        case .regular: return L10n.Models.weightRegular
+        case .medium: return L10n.Models.weightMedium
+        case .semibold: return L10n.Models.weightSemibold
+        case .bold: return L10n.Models.weightBold
         }
     }
 }
@@ -134,11 +135,11 @@ public enum AccentColorPreset: String, Codable, CaseIterable, Sendable, Identifi
 
     public var title: String {
         switch self {
-        case .pureWhite: return "白色"
-        case .warmGold: return "暖黄"
-        case .mintGreen: return "翠绿"
-        case .skyBlue: return "天蓝"
-        case .softPink: return "浅粉"
+        case .pureWhite: return L10n.Models.colorPureWhite
+        case .warmGold: return L10n.Models.colorWarmGold
+        case .mintGreen: return L10n.Models.colorMintGreen
+        case .skyBlue: return L10n.Models.colorSkyBlue
+        case .softPink: return L10n.Models.colorSoftPink
         }
     }
 
@@ -184,7 +185,6 @@ public struct AppSettings: Codable, Equatable, Sendable {
     public var secondaryColor: RGBAColor
     public var providerPreference: ProviderPreference
     public var autoCheckUpdates: Bool
-    public var updateRepository: String
 
     public init(
         isOverlayVisible: Bool = true,
@@ -203,8 +203,7 @@ public struct AppSettings: Codable, Equatable, Sendable {
         primaryColor: RGBAColor = .pureWhite,
         secondaryColor: RGBAColor = .softSecondary,
         providerPreference: ProviderPreference = .auto,
-        autoCheckUpdates: Bool = true,
-        updateRepository: String = UpdateService.defaultRepository
+        autoCheckUpdates: Bool = true
     ) {
         self.isOverlayVisible = isOverlayVisible
         self.isClickThroughLocked = isClickThroughLocked
@@ -223,7 +222,6 @@ public struct AppSettings: Codable, Equatable, Sendable {
         self.secondaryColor = secondaryColor
         self.providerPreference = providerPreference
         self.autoCheckUpdates = autoCheckUpdates
-        self.updateRepository = updateRepository
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -245,7 +243,6 @@ public struct AppSettings: Codable, Equatable, Sendable {
         case accentColor // legacy v0.1 key for seamless migration
         case providerPreference
         case autoCheckUpdates
-        case updateRepository
     }
 
     public init(from decoder: Decoder) throws {
@@ -280,7 +277,6 @@ public struct AppSettings: Codable, Equatable, Sendable {
         self.secondaryColor = (try? c.decodeIfPresent(RGBAColor.self, forKey: .secondaryColor)) ?? defaults.secondaryColor
         self.providerPreference = (try? c.decodeIfPresent(ProviderPreference.self, forKey: .providerPreference)) ?? defaults.providerPreference
         self.autoCheckUpdates = (try? c.decodeIfPresent(Bool.self, forKey: .autoCheckUpdates)) ?? defaults.autoCheckUpdates
-        self.updateRepository = (try? c.decodeIfPresent(String.self, forKey: .updateRepository)) ?? defaults.updateRepository
     }
 
     public func encode(to encoder: Encoder) throws {
@@ -302,24 +298,29 @@ public struct AppSettings: Codable, Equatable, Sendable {
         try c.encode(secondaryColor, forKey: .secondaryColor)
         try c.encode(providerPreference, forKey: .providerPreference)
         try c.encode(autoCheckUpdates, forKey: .autoCheckUpdates)
-        try c.encode(updateRepository, forKey: .updateRepository)
     }
 
     private static let defaultsKey = "com.lyrift.app.settings.v1"
+    private static let logger = Logger(subsystem: "com.lyrift.app", category: "AppSettings")
 
     public static func load(from defaults: UserDefaults = .standard) -> AppSettings {
-        guard
-            let data = defaults.data(forKey: defaultsKey),
-            let decoded = try? JSONDecoder().decode(AppSettings.self, from: data)
-        else {
+        guard let data = defaults.data(forKey: defaultsKey) else {
             return AppSettings()
         }
-        return decoded
+        do {
+            return try JSONDecoder().decode(AppSettings.self, from: data)
+        } catch {
+            logger.error("Failed to decode persisted AppSettings; falling back to defaults: \(error.localizedDescription, privacy: .public)")
+            return AppSettings()
+        }
     }
 
     public func save(to defaults: UserDefaults = .standard) {
-        if let data = try? JSONEncoder().encode(self) {
+        do {
+            let data = try JSONEncoder().encode(self)
             defaults.set(data, forKey: Self.defaultsKey)
+        } catch {
+            Self.logger.error("Failed to encode AppSettings for persistence: \(error.localizedDescription, privacy: .public)")
         }
     }
 }

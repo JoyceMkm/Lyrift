@@ -166,51 +166,51 @@ public enum UpdateError: Error, Equatable, Sendable, LocalizedError {
     public var errorDescription: String? {
         switch self {
         case .invalidRepository:
-            return "更新仓库格式无效，应为 owner/repo（例如 JoyceMkm/Lyrift）"
+            return L10n.Errors.invalidRepository
         case .noReleasePublished:
-            return "仓库尚未发布任何 Release"
+            return L10n.Errors.noReleasePublished
         case .httpError(let code):
-            return "检查更新失败（HTTP \(code)）"
+            return L10n.Errors.updateHTTPError(code)
         case .invalidReleaseVersion(let tag):
-            return "无法解析最新版本号：\(tag)"
+            return L10n.Errors.invalidReleaseVersion(tag)
         case .missingDownloadAsset:
-            return "最新 Release 中未找到适配当前架构的 .dmg 安装包"
+            return L10n.Errors.missingDownloadAsset
         case .untrustedDownloadURL(let url):
-            return "安装包下载地址不受信任，已中止更新：\(url)"
+            return L10n.Errors.untrustedDownloadURL(url)
         case .missingChecksumAsset:
-            return "最新 Release 缺少与安装包匹配的 .sha256 校验文件，已中止自动安装"
+            return L10n.Errors.missingChecksumAsset
         case .checksumDownloadFailed(let code):
-            return "下载 SHA256 校验文件失败（HTTP \(code)），已中止安装"
+            return L10n.Errors.checksumDownloadFailed(code)
         case .invalidChecksumFormat:
-            return "SHA256 校验文件格式无效，已中止安装"
+            return L10n.Errors.invalidChecksumFormat
         case .checksumMismatch:
-            return "安装包 SHA256 校验失败，已中止安装"
+            return L10n.Errors.checksumMismatch
         case .invalidPublicKey:
-            return "内置 Ed25519 公钥配置无效，无法验证安装包签名"
+            return L10n.Errors.invalidPublicKey
         case .missingSignatureAsset:
-            return "最新 Release 缺少 Ed25519 签名文件（.sig），已中止安装"
+            return L10n.Errors.missingSignatureAsset
         case .signatureDownloadFailed(let code):
-            return "下载 Ed25519 签名文件失败（HTTP \(code)），已中止安装"
+            return L10n.Errors.signatureDownloadFailed(code)
         case .invalidSignatureFormat:
-            return "Ed25519 签名文件格式无效，已中止安装"
+            return L10n.Errors.invalidSignatureFormat
         case .invalidSignature:
-            return "安装包 Ed25519 数字签名校验失败，已中止安装"
+            return L10n.Errors.invalidSignature
         case .appTranslocated(let path):
-            return "应用正运行在 macOS 安全隔离路径中（\(path)），请先将 Lyrift.app 移至「应用程序」文件夹后再更新"
+            return L10n.Errors.appTranslocated(path)
         case .notInstalledAsAppBundle:
-            return "当前不是从 .app 包运行，无法直接覆盖更新"
+            return L10n.Errors.notInstalledAsAppBundle
         case .bundleNotWritable(let path):
-            return "没有覆盖写入权限：\(path)"
+            return L10n.Errors.bundleNotWritable(path)
         case .mountFailed(let msg):
-            return "挂载安装包失败：\(msg)"
+            return L10n.Errors.mountFailed(msg)
         case .appNotFoundInDMG:
-            return "安装包内未找到 Lyrift.app"
+            return L10n.Errors.appNotFoundInDMG
         case .bundleIdentifierMismatch(let found):
-            return "安装包签名标识不匹配（\(found)），已中止覆盖"
+            return L10n.Errors.bundleIdentifierMismatch(found)
         case .codeSignatureVerificationFailed(let msg):
-            return "安装包代码签名完整性校验失败：\(msg)"
+            return L10n.Errors.codeSignatureVerificationFailed(msg)
         case .installFailed(let msg):
-            return "更新安装失败：\(msg)"
+            return L10n.Errors.installFailed(msg)
         }
     }
 }
@@ -218,6 +218,7 @@ public enum UpdateError: Error, Equatable, Sendable, LocalizedError {
 /// Checks GitHub Releases API for newer versions of Lyrift and parses `.sha256` checksum files.
 public final class UpdateService: Sendable {
     public static let defaultRepository = "JoyceMkm/Lyrift"
+    public static let defaultReleasesURL = URL(string: "https://github.com/JoyceMkm/Lyrift/releases")!
 
     /// Trusted HTTPS hosts permitted for GitHub Release asset downloads and redirects.
     public static let defaultAllowedDownloadHosts: Set<String> = [

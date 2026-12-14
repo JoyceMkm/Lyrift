@@ -386,8 +386,7 @@ public final class SpotifyPlaybackMonitor: @unchecked Sendable {
                 name: name,
                 artist: artist,
                 album: album,
-                duration: durationSeconds,
-                artworkURL: nil
+                duration: durationSeconds
             )
 
             let updated = PlaybackSnapshot(

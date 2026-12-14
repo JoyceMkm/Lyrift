@@ -32,9 +32,25 @@ struct WindowDragOverlay: NSViewRepresentable {
 
     final class DragView: NSView {
         var onDoubleClick: (() -> Void)?
+        private var hoverTrackingArea: NSTrackingArea?
 
         override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
         override var mouseDownCanMoveWindow: Bool { true }
+
+        override func updateTrackingAreas() {
+            super.updateTrackingAreas()
+            if let existing = hoverTrackingArea {
+                removeTrackingArea(existing)
+            }
+            let area = NSTrackingArea(
+                rect: .zero,
+                options: [.mouseEnteredAndExited, .activeAlways, .inVisibleRect],
+                owner: self,
+                userInfo: nil
+            )
+            addTrackingArea(area)
+            hoverTrackingArea = area
+        }
 
         override func resetCursorRects() {
             super.resetCursorRects()
@@ -189,7 +205,15 @@ private struct FloatingBarButton: View {
 }
 
 struct FloatingLyricsView: View {
+    private static let panelCoordinateSpace = "lyriftPanelSpace"
+
     let model: AppModel
+    var onPillFrameChange: ((CGRect) -> Void)?
+
+    init(model: AppModel, onPillFrameChange: ((CGRect) -> Void)? = nil) {
+        self.model = model
+        self.onPillFrameChange = onPillFrameChange
+    }
 
     private var primaryColor: Color {
         Color(rgba: model.settings.primaryColor)
@@ -199,9 +223,14 @@ struct FloatingLyricsView: View {
         Color(rgba: model.settings.secondaryColor)
     }
 
+    private var isLyricsFailed: Bool {
+        if case .failed = model.lyricsState { return true }
+        return false
+    }
+
     private var primaryText: String {
         if model.snapshot.track == nil {
-            return "等待 Spotify 播放"
+            return L10n.Overlay.waitingForSpotify
         }
 
         switch model.lyricsState {
@@ -209,12 +238,17 @@ struct FloatingLyricsView: View {
             return model.snapshot.track?.displayTitle ?? "Lyrift"
         case .loading:
             return "♪ \(model.snapshot.track?.name ?? "")"
-        case .notFound:
+        case .notFound, .failed:
             return "♪ \(model.snapshot.track?.displayTitle ?? "")"
+        case .notApplicable:
+            if let track = model.snapshot.track {
+                return track.name.isEmpty ? track.displayTitle : track.name
+            }
+            return "Lyrift"
         case .loaded(let doc, _):
             switch doc.kind {
             case .instrumental:
-                return "♪ 纯音乐"
+                return L10n.Overlay.instrumentalTitle
             case .plain:
                 return "♪ \(model.snapshot.track?.displayTitle ?? "")"
             case .synced:
@@ -229,7 +263,15 @@ struct FloatingLyricsView: View {
 
     private var secondaryText: String? {
         if model.snapshot.track == nil {
-            return model.isInteractiveMode ? "拖动可调整位置，双击打开设置" : nil
+            return model.isInteractiveMode ? L10n.Overlay.dragHint : nil
+        }
+
+        if case .failed = model.lyricsState {
+            return L10n.Overlay.lyricsFetchFailedHint
+        }
+
+        if case .notApplicable = model.lyricsState {
+            return model.settings.displayMode == .dualLine ? nonMusicSubtitle(for: model.snapshot.track) : nil
         }
 
         if model.settings.displayMode == .singleLine {
@@ -243,15 +285,19 @@ struct FloatingLyricsView: View {
 
         switch model.lyricsState {
         case .loading:
-            return "搜索歌词中…"
+            return L10n.Overlay.searchingLyrics
         case .notFound:
-            return "无同步歌词"
+            return L10n.Overlay.noSyncedLyrics
+        case .failed:
+            return L10n.Overlay.lyricsFetchFailedHint
+        case .notApplicable:
+            return nonMusicSubtitle(for: model.snapshot.track)
         case .loaded(let doc, _):
             switch doc.kind {
             case .instrumental:
                 return model.snapshot.track?.displayTitle
             case .plain:
-                return "无时间轴歌词"
+                return L10n.Overlay.plainLyricsNotice
             case .synced:
                 if model.settings.showTranslation,
                    let translation = model.currentFrame.currentLine?.translation
@@ -271,6 +317,18 @@ struct FloatingLyricsView: View {
         }
     }
 
+    private var lineIndexToken: String {
+        model.currentFrame.currentIndex.map(String.init) ?? "none"
+    }
+
+    private var primaryTransitionID: String {
+        "primary-\(lineIndexToken)-\(primaryText)"
+    }
+
+    private var secondaryTransitionID: String {
+        "secondary-\(lineIndexToken)-\(secondaryText ?? "")"
+    }
+
     var body: some View {
         VStack(spacing: 7) {
             if model.isInteractiveMode {
@@ -284,6 +342,16 @@ struct FloatingLyricsView: View {
                 .frame(maxWidth: CGFloat(model.settings.maxOverlayWidth))
                 .background {
                     backdropLayer
+                }
+                .background {
+                    GeometryReader { proxy in
+                        let frame = proxy.frame(in: .named(Self.panelCoordinateSpace)).integral
+                        Color.clear
+                            .onAppear { onPillFrameChange?(frame) }
+                            .onChange(of: frame) { _, newValue in
+                                onPillFrameChange?(newValue)
+                            }
+                    }
                 }
                 .overlay {
                     if model.isInteractiveMode {
@@ -312,8 +380,7 @@ struct FloatingLyricsView: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
         .padding(.horizontal, 12)
         .padding(.bottom, 8)
-        .animation(.spring(response: 0.28, dampingFraction: 0.88), value: primaryText)
-        .animation(.spring(response: 0.28, dampingFraction: 0.88), value: secondaryText)
+        .coordinateSpace(name: Self.panelCoordinateSpace)
         .animation(.easeInOut(duration: 0.16), value: model.isInteractiveMode)
     }
 
@@ -321,7 +388,7 @@ struct FloatingLyricsView: View {
     private var lyricsContent: some View {
         VStack(spacing: 4) {
             Text(primaryText)
-                .id("primary-\(primaryText)")
+                .id(primaryTransitionID)
                 .font(.lyriftFont(
                     family: model.settings.fontFamily,
                     size: CGFloat(model.settings.fontSize),
@@ -339,13 +406,13 @@ struct FloatingLyricsView: View {
 
             if let secondary = secondaryText, !secondary.isEmpty {
                 Text(secondary)
-                    .id("secondary-\(secondary)")
+                    .id(secondaryTransitionID)
                     .font(.lyriftFont(
                         family: model.settings.fontFamily,
                         size: CGFloat(max(12, model.settings.fontSize * 0.62)),
                         weight: .medium
                     ))
-                    .foregroundStyle(secondaryColor)
+                    .foregroundStyle(isLyricsFailed ? Color.orange.opacity(0.92) : secondaryColor)
                     .multilineTextAlignment(.center)
                     .lineLimit(1)
                     .truncationMode(.tail)
@@ -353,6 +420,10 @@ struct FloatingLyricsView: View {
                     .transition(.opacity)
             }
         }
+        // Scope lyric-line animations strictly to the text container so VisualEffectBackground
+        // and WindowDragOverlay are never needlessly animated on line transitions.
+        .animation(.spring(response: 0.28, dampingFraction: 0.88), value: primaryTransitionID)
+        .animation(.spring(response: 0.28, dampingFraction: 0.88), value: secondaryTransitionID)
         .opacity(model.snapshot.status == .paused && !model.isInteractiveMode && !model.isSettingsWindowOpen ? 0.65 : 1.0)
     }
 
@@ -376,36 +447,55 @@ struct FloatingLyricsView: View {
 
     private var interactiveControlBar: some View {
         HStack(spacing: 4) {
-            FloatingBarButton(systemImage: "backward.fill", help: "上一首") { model.previousTrack() }
+            FloatingBarButton(systemImage: "backward.fill", help: L10n.Overlay.previousTrackHelp) {
+                model.previousTrack()
+            }
             FloatingBarButton(
                 systemImage: model.snapshot.status == .playing ? "pause.fill" : "play.fill",
-                help: model.snapshot.status == .playing ? "暂停" : "播放"
-            ) { model.playPause() }
-            FloatingBarButton(systemImage: "forward.fill", help: "下一首") { model.nextTrack() }
+                help: model.snapshot.status == .playing ? L10n.Overlay.pauseHelp : L10n.Overlay.playHelp
+            ) {
+                model.playPause()
+            }
+            FloatingBarButton(systemImage: "forward.fill", help: L10n.Overlay.nextTrackHelp) {
+                model.nextTrack()
+            }
+
+            if isLyricsFailed {
+                barDivider
+                FloatingBarButton(systemImage: "arrow.clockwise", help: L10n.Overlay.retryLyricsHelp) {
+                    model.reloadCurrentLyrics()
+                }
+            }
 
             barDivider
 
-            FloatingBarButton("A-", help: "缩小 (⌘-)") { model.decreaseFontSize() }
+            FloatingBarButton("A-", help: L10n.Overlay.decreaseFontSizeHelp) { model.decreaseFontSize() }
             Text("\(Int(model.settings.fontSize))")
                 .font(.system(size: 10.5, weight: .medium, design: .monospaced))
                 .foregroundStyle(.white.opacity(0.68))
                 .frame(minWidth: 18)
-            FloatingBarButton("A+", help: "放大 (⌘+)") { model.increaseFontSize() }
+            FloatingBarButton("A+", help: L10n.Overlay.increaseFontSizeHelp) { model.increaseFontSize() }
+
+            if model.lyricsState != .notApplicable {
+                barDivider
+
+                FloatingBarButton("-0.5s", help: L10n.Overlay.delayLyricsHelp) { model.adjustOffset(by: -0.5) }
+                FloatingBarButton(formattedOffset(model.userOffset), help: L10n.Overlay.resetOffsetHelp) {
+                    model.resetOffset()
+                }
+                FloatingBarButton("+0.5s", help: L10n.Overlay.advanceLyricsHelp) { model.adjustOffset(by: 0.5) }
+            }
 
             barDivider
 
-            FloatingBarButton("-0.5s", help: "歌词延后 0.5 秒") { model.adjustOffset(by: -0.5) }
-            FloatingBarButton(formattedOffset(model.userOffset), help: "重置时间偏移") { model.resetOffset() }
-            FloatingBarButton("+0.5s", help: "歌词提前 0.5 秒") { model.adjustOffset(by: 0.5) }
-
-            barDivider
-
-            FloatingBarButton(systemImage: "slider.horizontal.3", help: "设置 (⌘,)") {
+            FloatingBarButton(systemImage: "slider.horizontal.3", help: L10n.Overlay.openSettingsHelp) {
                 model.openSettingsWindow()
             }
             FloatingBarButton(
                 systemImage: model.settings.isClickThroughLocked ? "lock.fill" : "lock.open.fill",
-                help: model.settings.isClickThroughLocked ? "松开 ⌥ 恢复穿透" : "锁定鼠标穿透"
+                help: model.settings.isClickThroughLocked
+                    ? L10n.Overlay.releaseOptionToRelockHelp
+                    : L10n.Overlay.lockClickThroughHelp
             ) {
                 model.settings.isClickThroughLocked.toggle()
             }
@@ -428,6 +518,17 @@ struct FloatingLyricsView: View {
             .frame(height: 11)
             .overlay(Color.white.opacity(0.20))
             .padding(.horizontal, 2)
+    }
+
+    private func nonMusicSubtitle(for track: Track?) -> String {
+        let lower = track?.id.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
+        if lower.hasPrefix("spotify:episode:") {
+            return L10n.Overlay.podcastStatus
+        }
+        if lower.hasPrefix("spotify:ad:") {
+            return L10n.Overlay.advertisementStatus
+        }
+        return L10n.Overlay.nonMusicStatus
     }
 
     private func formattedOffset(_ offset: TimeInterval) -> String {

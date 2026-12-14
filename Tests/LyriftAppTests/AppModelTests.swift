@@ -1,0 +1,1055 @@
+import AppKit
+import Foundation
+import os
+import XCTest
+@testable import LyriftApp
+@testable import LyriftCore
+
+// MARK: - Test Doubles
+
+private final class MockSpotifyBridge: SpotifyBridgeProtocol, Sendable {
+    private struct State {
+        var running: Bool = true
+        var snapshot: PlaybackSnapshot = .idle
+        var playPauseError: Error?
+        var nextTrackError: Error?
+        var previousTrackError: Error?
+    }
+
+    private let lock = OSAllocatedUnfairLock(initialState: State())
+
+    func setRunning(_ running: Bool) {
+        lock.withLock { $0.running = running }
+    }
+
+    func setSnapshot(_ snapshot: PlaybackSnapshot) {
+        lock.withLock {
+            $0.running = snapshot.isSpotifyRunning
+            $0.snapshot = snapshot
+        }
+    }
+
+    func setControlErrors(
+        playPause: Error? = nil,
+        nextTrack: Error? = nil,
+        previousTrack: Error? = nil
+    ) {
+        lock.withLock {
+            $0.playPauseError = playPause
+            $0.nextTrackError = nextTrack
+            $0.previousTrackError = previousTrack
+        }
+    }
+
+    func isSpotifyRunning() -> Bool {
+        lock.withLock { $0.running }
+    }
+
+    func fetchSnapshot() async throws -> PlaybackSnapshot {
+        lock.withLock { $0.snapshot }
+    }
+
+    func playPause() async throws {
+        if let err = lock.withLock({ $0.playPauseError }) { throw err }
+    }
+
+    func nextTrack() async throws {
+        if let err = lock.withLock({ $0.nextTrackError }) { throw err }
+    }
+
+    func previousTrack() async throws {
+        if let err = lock.withLock({ $0.previousTrackError }) { throw err }
+    }
+}
+
+private final class MockNetworkMonitor: NetworkPathMonitoring, Sendable {
+    private struct State {
+        var isStarted = false
+        var handler: (@Sendable (Bool) -> Void)?
+    }
+
+    private let lock = OSAllocatedUnfairLock(initialState: State())
+
+    var isStarted: Bool {
+        lock.withLock { $0.isStarted }
+    }
+
+    func start(onStatusChange: @escaping @Sendable (Bool) -> Void) {
+        lock.withLock {
+            $0.isStarted = true
+            $0.handler = onStatusChange
+        }
+    }
+
+    func stop() {
+        lock.withLock {
+            $0.isStarted = false
+            $0.handler = nil
+        }
+    }
+
+    func emit(satisfied: Bool) {
+        let handler = lock.withLock { $0.handler }
+        handler?(satisfied)
+    }
+}
+
+private final class StubLyricsProvider: LyricsProvider, Sendable {
+    let id: LyricsProviderID
+    private let lock = OSAllocatedUnfairLock(initialState: 0)
+    private let handlerLock: OSAllocatedUnfairLock<@Sendable (Track) async throws -> LyricsDocument?>
+
+    var callCount: Int {
+        lock.withLock { $0 }
+    }
+
+    init(
+        id: LyricsProviderID,
+        handler: @escaping @Sendable (Track) async throws -> LyricsDocument?
+    ) {
+        self.id = id
+        self.handlerLock = OSAllocatedUnfairLock(initialState: handler)
+    }
+
+    func setHandler(_ handler: @escaping @Sendable (Track) async throws -> LyricsDocument?) {
+        handlerLock.withLock { $0 = handler }
+    }
+
+    func fetchLyrics(for track: Track) async throws -> LyricsDocument? {
+        lock.withLock { $0 += 1 }
+        let handler = handlerLock.withLock { $0 }
+        return try await handler(track)
+    }
+}
+
+private final class AsyncGate: Sendable {
+    private struct State {
+        var isOpen = false
+        var waiters: [CheckedContinuation<Void, Never>] = []
+    }
+
+    private let lock = OSAllocatedUnfairLock(initialState: State())
+
+    func wait() async {
+        await withCheckedContinuation { continuation in
+            let immediate = lock.withLock { state -> Bool in
+                if state.isOpen { return true }
+                state.waiters.append(continuation)
+                return false
+            }
+            if immediate {
+                continuation.resume()
+            }
+        }
+    }
+
+    func open() {
+        let waiters = lock.withLock { state -> [CheckedContinuation<Void, Never>] in
+            state.isOpen = true
+            let pending = state.waiters
+            state.waiters.removeAll()
+            return pending
+        }
+        for waiter in waiters {
+            waiter.resume()
+        }
+    }
+}
+
+private final class AppMockURLProtocol: URLProtocol, @unchecked Sendable {
+    private static let handlers = OSAllocatedUnfairLock<[String: @Sendable (URLRequest) throws -> (HTTPURLResponse, Data)]>(initialState: [:])
+
+    static func register(
+        token: String,
+        handler: @escaping @Sendable (URLRequest) throws -> (HTTPURLResponse, Data)
+    ) {
+        handlers.withLock { $0[token] = handler }
+    }
+
+    static func unregister(token: String) {
+        _ = handlers.withLock { $0.removeValue(forKey: token) }
+    }
+
+    static func makeSession(token: String) -> URLSession {
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [AppMockURLProtocol.self]
+        config.httpAdditionalHeaders = ["X-AppTest-Token": token]
+        return URLSession(configuration: config)
+    }
+
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+
+    override func startLoading() {
+        let token = request.value(forHTTPHeaderField: "X-AppTest-Token") ?? ""
+        let handler = Self.handlers.withLock { $0[token] }
+        guard let handler else {
+            client?.urlProtocol(self, didFailWithError: URLError(.badURL))
+            return
+        }
+        do {
+            let (response, data) = try handler(request)
+            client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+            client?.urlProtocol(self, didLoad: data)
+            client?.urlProtocolDidFinishLoading(self)
+        } catch {
+            client?.urlProtocol(self, didFailWithError: error)
+        }
+    }
+
+    override func stopLoading() {}
+}
+
+// MARK: - Tests
+
+@MainActor
+final class AppModelTests: XCTestCase {
+    private var tempDirs: [URL] = []
+    private var suiteNames: [String] = []
+    private var urlTokens: [String] = []
+
+    override func tearDown() async throws {
+        L10n.overrideLanguage = nil
+        for token in urlTokens {
+            AppMockURLProtocol.unregister(token: token)
+        }
+        urlTokens.removeAll()
+        for suite in suiteNames {
+            UserDefaults(suiteName: suite)?.removePersistentDomain(forName: suite)
+        }
+        suiteNames.removeAll()
+        for dir in tempDirs {
+            try? FileManager.default.removeItem(at: dir)
+        }
+        tempDirs.removeAll()
+        try await super.tearDown()
+    }
+
+    private func makeIsolatedDefaults() -> UserDefaults {
+        let name = "com.lyrift.tests.\(UUID().uuidString)"
+        suiteNames.append(name)
+        let defaults = UserDefaults(suiteName: name)!
+        defaults.removePersistentDomain(forName: name)
+        return defaults
+    }
+
+    private func makeTempDir() -> URL {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("lyrift-app-tests-\(UUID().uuidString)", isDirectory: true)
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        tempDirs.append(dir)
+        return dir
+    }
+
+    private func makeLyricsCache() -> LyricsCache {
+        let root = makeTempDir()
+        return LyricsCache(
+            baseCacheDirectory: root.appendingPathComponent("cache"),
+            baseSupportDirectory: root.appendingPathComponent("support")
+        )
+    }
+
+    private func makeMockURLSession(
+        handler: @escaping @Sendable (URLRequest) throws -> (HTTPURLResponse, Data)
+    ) -> URLSession {
+        let token = UUID().uuidString
+        urlTokens.append(token)
+        AppMockURLProtocol.register(token: token, handler: handler)
+        return AppMockURLProtocol.makeSession(token: token)
+    }
+
+    private func waitUntil(
+        timeoutSeconds: Double = 3.0,
+        _ condition: () -> Bool
+    ) async -> Bool {
+        let deadline = Date().addingTimeInterval(timeoutSeconds)
+        while Date() < deadline {
+            if condition() { return true }
+            try? await Task.sleep(nanoseconds: 15_000_000)
+        }
+        return condition()
+    }
+
+    // MARK: - 1. Track Switch, Lyrics Load & Event-Driven Timer
+
+    func testTrackSwitchLoadsLyricsSchedulesEventDrivenTimerAndStopsWhenHiddenPausedOrAtLastLine() async {
+        let bridge = MockSpotifyBridge()
+        let track = Track(id: "spotify:track:sync1", name: "Sync Song", artist: "Artist", duration: 120)
+        let doc = LyricsDocument(
+            trackID: track.id,
+            trackName: track.name,
+            artistName: track.artist,
+            provider: .lrclib,
+            kind: .synced,
+            lines: [
+                LyricLine(time: 10.0, text: "First line"),
+                LyricLine(time: 10.09, text: "Second line"),
+                LyricLine(time: 25.0, text: "Final line")
+            ]
+        )
+
+        let provider = StubLyricsProvider(id: .lrclib) { _ in doc }
+        let lyricsService = LyricsService(providers: [provider], cache: makeLyricsCache())
+        let monitor = SpotifyPlaybackMonitor(bridge: bridge)
+        let defaults = makeIsolatedDefaults()
+
+        // Start playback right at 10.0s so line 0 is active and line 1 is ~0.09s away.
+        bridge.setSnapshot(PlaybackSnapshot(status: .playing, track: track, position: 10.0, capturedAt: Date(), isSpotifyRunning: true))
+
+        let model = AppModel(
+            monitor: monitor,
+            lyricsService: lyricsService,
+            networkMonitor: MockNetworkMonitor(),
+            userDefaults: defaults,
+            initialUpdateCheckDelayNanoseconds: 3_600_000_000_000
+        )
+        model.settings.autoCheckUpdates = false
+        model.start()
+        defer { model.stop() }
+
+        // Wait for lyrics load and automatic one-shot transition from line 0 -> line 1!
+        let reachedLine1 = await waitUntil {
+            model.lyricsState.document != nil && model.currentFrame.currentIndex == 1
+        }
+        XCTAssertTrue(reachedLine1, "Event-driven timer should automatically advance to line 1")
+        XCTAssertEqual(model.currentFrame.currentLine?.text, "Second line")
+        XCTAssertTrue(model.isRenderTimerScheduled)
+        // Next line is at 25.0s (~14.9s away), proving we schedule an event-driven delay instead of 80ms polling!
+        XCTAssertGreaterThan(model.scheduledRenderTimerInterval ?? 0, 5.0)
+
+        // Hiding the overlay MUST stop the render timer completely.
+        model.settings.isOverlayVisible = false
+        XCTAssertFalse(model.shouldDisplayOverlay)
+        XCTAssertFalse(model.isRenderTimerScheduled, "Timer must stop when overlay is hidden")
+
+        // Re-showing the overlay MUST immediately recompute and re-arm the timer.
+        model.settings.isOverlayVisible = true
+        XCTAssertTrue(model.shouldDisplayOverlay)
+        XCTAssertTrue(model.isRenderTimerScheduled, "Timer must re-arm when overlay becomes visible again")
+
+        // Pausing playback MUST stop the render timer completely.
+        bridge.setSnapshot(PlaybackSnapshot(status: .paused, track: track, position: 12.0, capturedAt: Date(), isSpotifyRunning: true))
+        monitor.refreshNow()
+        let paused = await waitUntil { model.snapshot.status == .paused }
+        XCTAssertTrue(paused)
+        XCTAssertFalse(model.isRenderTimerScheduled, "Timer must stop while paused")
+
+        // Seeking onto the final line (no nextTransitionTime) while playing MUST NOT schedule a timer.
+        bridge.setSnapshot(PlaybackSnapshot(status: .playing, track: track, position: 26.0, capturedAt: Date(), isSpotifyRunning: true))
+        monitor.refreshNow()
+        let onFinalLine = await waitUntil { model.currentFrame.currentIndex == 2 }
+        XCTAssertTrue(onFinalLine)
+        XCTAssertNil(model.currentFrame.nextTransitionTime)
+        XCTAssertFalse(model.isRenderTimerScheduled, "Timer must not be scheduled after the final lyric line")
+    }
+
+    // MARK: - 2. Podcast & Ad Handling
+
+    func testPodcastAndAdvertisementTracksReportNotApplicableWithoutCallingProviders() async {
+        let bridge = MockSpotifyBridge()
+        let provider = StubLyricsProvider(id: .lrclib) { track in
+            LyricsDocument(
+                trackID: track.id,
+                trackName: track.name,
+                artistName: track.artist,
+                provider: .lrclib,
+                kind: .synced,
+                lines: [LyricLine(time: 1.0, text: "Music line")]
+            )
+        }
+        let lyricsService = LyricsService(providers: [provider], cache: makeLyricsCache())
+        let monitor = SpotifyPlaybackMonitor(bridge: bridge)
+
+        let episode = Track(id: "spotify:episode:ep42", name: "Tech Podcast Ep 42", artist: "Host", duration: 1800)
+        bridge.setSnapshot(PlaybackSnapshot(status: .playing, track: episode, position: 15, isSpotifyRunning: true))
+
+        let model = AppModel(
+            monitor: monitor,
+            lyricsService: lyricsService,
+            networkMonitor: MockNetworkMonitor(),
+            userDefaults: makeIsolatedDefaults(),
+            initialUpdateCheckDelayNanoseconds: 3_600_000_000_000
+        )
+        model.settings.autoCheckUpdates = false
+        model.start()
+        defer { model.stop() }
+
+        let gotEpisode = await waitUntil { model.lyricsState == .notApplicable }
+        XCTAssertTrue(gotEpisode)
+        XCTAssertEqual(provider.callCount, 0)
+        XCTAssertFalse(model.isRenderTimerScheduled)
+
+        // Manual reload on podcast must keep .notApplicable and never call providers.
+        model.reloadCurrentLyrics()
+        XCTAssertEqual(model.lyricsState, .notApplicable)
+        XCTAssertEqual(provider.callCount, 0)
+
+        // Switch to Spotify advertisement -> also .notApplicable with 0 provider calls.
+        let ad = Track(id: "spotify:ad:promo99", name: "Sponsor Message", artist: "", duration: 30)
+        bridge.setSnapshot(PlaybackSnapshot(status: .playing, track: ad, position: 2, isSpotifyRunning: true))
+        monitor.refreshNow()
+
+        let gotAd = await waitUntil { model.snapshot.track?.id == ad.id && model.lyricsState == .notApplicable }
+        XCTAssertTrue(gotAd)
+        XCTAssertEqual(provider.callCount, 0)
+
+        // Switch to a real music track -> fetches and loads lyrics normally.
+        let music = Track(id: "spotify:track:real1", name: "Real Song", artist: "Real Artist", duration: 200)
+        bridge.setSnapshot(PlaybackSnapshot(status: .playing, track: music, position: 2, isSpotifyRunning: true))
+        monitor.refreshNow()
+
+        let gotMusic = await waitUntil { model.lyricsState.document?.trackID == music.id }
+        XCTAssertTrue(gotMusic)
+        XCTAssertEqual(provider.callCount, 1)
+    }
+
+    // MARK: - 3. Network Failure (.failed), Auto-Retry on Reconnect & Manual Retry
+
+    func testNetworkFailureTransitionsToFailedAndAutoRetriesOnReconnect() async {
+        let bridge = MockSpotifyBridge()
+        let networkMonitor = MockNetworkMonitor()
+        let track = Track(id: "spotify:track:net1", name: "Offline Song", artist: "Artist", duration: 180)
+        let doc = LyricsDocument(
+            trackID: track.id,
+            trackName: track.name,
+            artistName: track.artist,
+            provider: .lrclib,
+            kind: .synced,
+            lines: [LyricLine(time: 1.0, text: "Recovered lyric")]
+        )
+
+        let shouldFail = OSAllocatedUnfairLock(initialState: true)
+        let provider = StubLyricsProvider(id: .lrclib) { _ in
+            if shouldFail.withLock({ $0 }) {
+                throw LyricsProviderError.httpError(provider: .lrclib, statusCode: 503)
+            }
+            return doc
+        }
+        let lyricsService = LyricsService(providers: [provider], cache: makeLyricsCache())
+        let monitor = SpotifyPlaybackMonitor(bridge: bridge)
+
+        bridge.setSnapshot(PlaybackSnapshot(status: .playing, track: track, position: 5, isSpotifyRunning: true))
+
+        let model = AppModel(
+            monitor: monitor,
+            lyricsService: lyricsService,
+            networkMonitor: networkMonitor,
+            userDefaults: makeIsolatedDefaults(),
+            initialUpdateCheckDelayNanoseconds: 3_600_000_000_000
+        )
+        model.settings.autoCheckUpdates = false
+        model.start()
+        defer { model.stop() }
+
+        XCTAssertTrue(networkMonitor.isStarted)
+
+        // Network failure must set `.failed`, NEVER `.notFound`.
+        let enteredFailed = await waitUntil {
+            if case .failed = model.lyricsState { return true }
+            return false
+        }
+        XCTAssertTrue(enteredFailed)
+        XCTAssertNotEqual(model.lyricsState, .notFound)
+
+        // Simulate offline -> online recovery transition: AppModel must auto-retry!
+        networkMonitor.emit(satisfied: false)
+        try? await Task.sleep(nanoseconds: 30_000_000)
+
+        shouldFail.withLock { $0 = false }
+        networkMonitor.emit(satisfied: true)
+
+        let autoRecovered = await waitUntil { model.lyricsState == .loaded(doc, fromCache: false) }
+        XCTAssertTrue(autoRecovered, "Restoring network connectivity must automatically retry failed lyrics fetch")
+        XCTAssertEqual(provider.callCount, 2)
+
+        // Verify manual retry after a forced failure also recovers cleanly.
+        shouldFail.withLock { $0 = true }
+        model.reloadCurrentLyrics()
+        let failedAgain = await waitUntil {
+            if case .failed = model.lyricsState { return true }
+            return false
+        }
+        XCTAssertTrue(failedAgain)
+
+        shouldFail.withLock { $0 = false }
+        model.reloadCurrentLyrics()
+        let manuallyRecovered = await waitUntil { model.lyricsState == .loaded(doc, fromCache: false) }
+        XCTAssertTrue(manuallyRecovered)
+    }
+
+    // MARK: - 4. userOffset Race Condition Safety
+
+    func testInFlightFetchAndReloadNeverClobberUserOffsetAdjustments() async {
+        let bridge = MockSpotifyBridge()
+        let track1 = Track(id: "spotify:track:offset1", name: "Offset Song", artist: "Artist", duration: 200)
+        let track2 = Track(id: "spotify:track:offset2", name: "Second Song", artist: "Artist", duration: 200)
+
+        let cache = makeLyricsCache()
+        await cache.saveOffset(-1.5, for: track2)
+
+        let enteredFetch = AsyncGate()
+        let releaseFetch = AsyncGate()
+        let provider = StubLyricsProvider(id: .lrclib) { track in
+            if track.id == track1.id {
+                enteredFetch.open()
+                await releaseFetch.wait()
+            }
+            return LyricsDocument(
+                trackID: track.id,
+                trackName: track.name,
+                artistName: track.artist,
+                provider: .lrclib,
+                kind: .synced,
+                lines: [LyricLine(time: 10.0, text: "Line")]
+            )
+        }
+        let lyricsService = LyricsService(providers: [provider], cache: cache)
+        let monitor = SpotifyPlaybackMonitor(bridge: bridge)
+
+        bridge.setSnapshot(PlaybackSnapshot(status: .playing, track: track1, position: 10, isSpotifyRunning: true))
+
+        let model = AppModel(
+            monitor: monitor,
+            lyricsService: lyricsService,
+            networkMonitor: MockNetworkMonitor(),
+            userDefaults: makeIsolatedDefaults(),
+            initialUpdateCheckDelayNanoseconds: 3_600_000_000_000
+        )
+        model.settings.autoCheckUpdates = false
+        model.start()
+        defer {
+            releaseFetch.open()
+            model.stop()
+        }
+
+        await enteredFetch.wait()
+        // Wait until AppModel has processed the snapshot and entered .loading.
+        let isLoading = await waitUntil { model.lyricsState == .loading && model.snapshot.track?.id == track1.id }
+        XCTAssertTrue(isLoading)
+
+        // User adjusts offset while initial fetch is STILL in flight.
+        model.adjustOffset(by: 0.5)
+        model.adjustOffset(by: 0.5)
+        XCTAssertEqual(model.userOffset, 1.0, accuracy: 0.001)
+
+        // Release in-flight fetch -> must NOT clobber userOffset back to 0.0!
+        releaseFetch.open()
+        let loaded = await waitUntil { model.lyricsState.document?.trackID == track1.id }
+        XCTAssertTrue(loaded)
+        XCTAssertEqual(model.userOffset, 1.0, accuracy: 0.001, "In-flight fetch must not overwrite userOffset")
+
+        // Reloading lyrics for the same track must also preserve userOffset.
+        model.reloadCurrentLyrics()
+        let reloaded = await waitUntil { model.lyricsState.document?.trackID == track1.id && provider.callCount >= 2 }
+        XCTAssertTrue(reloaded)
+        XCTAssertEqual(model.userOffset, 1.0, accuracy: 0.001, "reloadCurrentLyrics must not overwrite userOffset")
+
+        // Switching to a new track loads that track's persisted offset (-1.5s).
+        bridge.setSnapshot(PlaybackSnapshot(status: .playing, track: track2, position: 10, isSpotifyRunning: true))
+        monitor.refreshNow()
+        let loadedTrack2 = await waitUntil { model.lyricsState.document?.trackID == track2.id }
+        XCTAssertTrue(loadedTrack2)
+        XCTAssertEqual(model.userOffset, -1.5, accuracy: 0.001)
+    }
+
+    // MARK: - 5. Overlay Visibility & Option Key Gating
+
+    func testShouldDisplayOverlayNeverPopsUpOnOptionWhenSpotifyStoppedOrHidden() async {
+        let bridge = MockSpotifyBridge()
+        bridge.setRunning(false)
+        let monitor = SpotifyPlaybackMonitor(bridge: bridge)
+        let model = AppModel(
+            monitor: monitor,
+            lyricsService: LyricsService(providers: [], cache: makeLyricsCache()),
+            networkMonitor: MockNetworkMonitor(),
+            userDefaults: makeIsolatedDefaults(),
+            initialUpdateCheckDelayNanoseconds: 3_600_000_000_000
+        )
+        model.settings.autoCheckUpdates = false
+
+        // Spotify not running + locked -> overlay hidden, and pressing Option MUST NOT pop it up!
+        XCTAssertFalse(model.shouldDisplayOverlay)
+        model.isOptionKeyPressed = true
+        XCTAssertFalse(model.shouldDisplayOverlay, "Holding Option must never force-show overlay when Spotify is stopped")
+        XCTAssertFalse(model.isInteractiveMode)
+        model.isOptionKeyPressed = false
+
+        // Explicit unlock DOES show overlay for positioning.
+        model.settings.isClickThroughLocked = false
+        XCTAssertTrue(model.shouldDisplayOverlay)
+        XCTAssertTrue(model.isInteractiveMode)
+        model.settings.isClickThroughLocked = true
+        XCTAssertFalse(model.shouldDisplayOverlay)
+
+        // Opening Settings window DOES show overlay for preview/positioning.
+        model.isSettingsWindowOpen = true
+        XCTAssertTrue(model.shouldDisplayOverlay)
+        model.isSettingsWindowOpen = false
+        XCTAssertFalse(model.shouldDisplayOverlay)
+
+        // When Spotify is playing and locked, overlay IS visible and Option activates interactive mode.
+        let track = Track(id: "spotify:track:play1", name: "Playing", artist: "Artist", duration: 180)
+        bridge.setSnapshot(PlaybackSnapshot(status: .playing, track: track, position: 5, isSpotifyRunning: true))
+        model.start()
+        defer { model.stop() }
+
+        let playing = await waitUntil { model.snapshot.status == .playing }
+        XCTAssertTrue(playing)
+        XCTAssertTrue(model.shouldDisplayOverlay)
+        XCTAssertFalse(model.isInteractiveMode)
+
+        model.isOptionKeyPressed = true
+        XCTAssertTrue(model.isInteractiveMode)
+
+        // When user hides overlay completely, Option must not show or activate it.
+        model.settings.isOverlayVisible = false
+        XCTAssertFalse(model.shouldDisplayOverlay)
+        XCTAssertFalse(model.isInteractiveMode)
+        XCTAssertFalse(model.isOptionKeyPressed)
+    }
+
+    func testOptionInteractionGateClampingPanelSizingAndSettingsPreview() {
+        var gate = OptionInteractionGate(holdThreshold: 0.30, proximityPadding: 24)
+        let panelFrame = NSRect(x: 400, y: 100, width: 600, height: 150)
+        let pillFrame = NSRect(x: 500, y: 108, width: 400, height: 80)
+        let t0 = Date(timeIntervalSince1970: 1_700_000_000)
+
+        // 1. Base overlay hidden -> never activates even when cursor is right on pill.
+        XCTAssertFalse(gate.evaluate(
+            flags: .option,
+            mouseLocation: NSPoint(x: 600, y: 140),
+            pillScreenFrame: pillFrame,
+            panelScreenFrame: panelFrame,
+            baseOverlayVisible: false,
+            isClickThroughLocked: true,
+            now: t0
+        ))
+
+        // 2. Modifier chords (⌥⌘, ⌥⇧, ⌥⌃) -> never activate even when hovering pill.
+        for chord: NSEvent.ModifierFlags in [[.option, .command], [.option, .shift], [.option, .control]] {
+            XCTAssertFalse(gate.evaluate(
+                flags: chord,
+                mouseLocation: NSPoint(x: 600, y: 140),
+                pillScreenFrame: pillFrame,
+                panelScreenFrame: panelFrame,
+                baseOverlayVisible: true,
+                isClickThroughLocked: true,
+                now: t0
+            ))
+        }
+
+        // 3. Pure ⌥ with cursor within 24pt of pill -> activates immediately (0ms).
+        XCTAssertTrue(gate.evaluate(
+            flags: .option,
+            mouseLocation: NSPoint(x: 480, y: 140), // 20pt left of pill (within 24pt padding)
+            pillScreenFrame: pillFrame,
+            panelScreenFrame: panelFrame,
+            baseOverlayVisible: true,
+            isClickThroughLocked: true,
+            now: t0
+        ))
+
+        // 4. Cursor exits panel while pointer is NOT pressed -> deactivates.
+        XCTAssertFalse(gate.evaluate(
+            flags: .option,
+            mouseLocation: NSPoint(x: 100, y: 500),
+            pillScreenFrame: pillFrame,
+            panelScreenFrame: panelFrame,
+            baseOverlayVisible: true,
+            isClickThroughLocked: true,
+            isPointerPressed: false,
+            now: t0.addingTimeInterval(0.05)
+        ))
+
+        // 5. Pure ⌥ pressed far away from panel -> stays inactive even after 500ms if cursor stays outside.
+        gate.reset()
+        XCTAssertFalse(gate.evaluate(
+            flags: .option,
+            mouseLocation: NSPoint(x: 50, y: 500),
+            pillScreenFrame: pillFrame,
+            panelScreenFrame: panelFrame,
+            baseOverlayVisible: true,
+            isClickThroughLocked: true,
+            now: t0
+        ))
+        XCTAssertFalse(gate.evaluate(
+            flags: .option,
+            mouseLocation: NSPoint(x: 60, y: 500),
+            pillScreenFrame: pillFrame,
+            panelScreenFrame: panelFrame,
+            baseOverlayVisible: true,
+            isClickThroughLocked: true,
+            now: t0.addingTimeInterval(0.50)
+        ))
+
+        // 6. While pure ⌥ has been held >= 300ms and cursor moves into panel -> activates!
+        XCTAssertTrue(gate.evaluate(
+            flags: .option,
+            mouseLocation: NSPoint(x: 420, y: 230), // inside panel (control bar zone), outside pill
+            pillScreenFrame: pillFrame,
+            panelScreenFrame: panelFrame,
+            baseOverlayVisible: true,
+            isClickThroughLocked: true,
+            now: t0.addingTimeInterval(0.55)
+        ))
+
+        // 7. Releasing ⌥ (including via Secure Input live flag verification) clears state cleanly.
+        XCTAssertFalse(gate.evaluate(
+            flags: [],
+            mouseLocation: NSPoint(x: 600, y: 140),
+            pillScreenFrame: pillFrame,
+            panelScreenFrame: panelFrame,
+            baseOverlayVisible: true,
+            isClickThroughLocked: true,
+            now: t0.addingTimeInterval(0.60)
+        ))
+        XCTAssertNil(gate.optionHeldSince)
+
+        // 8. Tightened panelSize & clampedAnchor prevents clipping behind macOS menu bar / notch.
+        let defaultSettings = AppSettings()
+        let lockedSize = FloatingLyricsPanelController.panelSize(for: defaultSettings, isInteractive: false)
+        let interactiveSize = FloatingLyricsPanelController.panelSize(for: defaultSettings, isInteractive: true)
+        XCTAssertLessThan(lockedSize.height, 150)
+        XCTAssertLessThan(interactiveSize.height, 190)
+        XCTAssertGreaterThan(interactiveSize.height, lockedSize.height)
+
+        let screenBounds = NSRect(x: 0, y: 0, width: 1440, height: 875)
+        let clamped = FloatingLyricsPanelController.clampedAnchor(
+            centerX: 720,
+            bottomY: 850, // way too high near top edge
+            panelHeight: interactiveSize.height,
+            bounds: screenBounds
+        )
+        XCTAssertLessThanOrEqual(
+            clamped.bottomY + interactiveSize.height,
+            screenBounds.maxY - 8,
+            "clampedAnchor must keep bottomY + panelHeight <= bounds.maxY - 8"
+        )
+
+        // 9. SettingsView preview secondary line: singleLine + showTranslation without translation must NOT show nextLine.
+        let frameNoTranslation = SyncedLyricsFrame(
+            currentIndex: 0,
+            currentLine: LyricLine(time: 1, text: "Current line", translation: nil),
+            nextLine: LyricLine(time: 5, text: "Next line"),
+            lineProgress: 0.2,
+            nextTransitionTime: 5
+        )
+        var singleSettings = AppSettings(displayMode: .singleLine, showTranslation: true)
+        XCTAssertNil(
+            SettingsView.resolvedPreviewSecondaryLine(settings: singleSettings, currentFrame: frameNoTranslation),
+            "singleLine + showTranslation without a real translation must not falsely preview nextLine"
+        )
+
+        let frameWithTranslation = SyncedLyricsFrame(
+            currentIndex: 0,
+            currentLine: LyricLine(time: 1, text: "Current line", translation: "当前行翻译"),
+            nextLine: LyricLine(time: 5, text: "Next line"),
+            lineProgress: 0.2,
+            nextTransitionTime: 5
+        )
+        XCTAssertEqual(
+            SettingsView.resolvedPreviewSecondaryLine(settings: singleSettings, currentFrame: frameWithTranslation),
+            "当前行翻译"
+        )
+
+        singleSettings.showTranslation = false
+        XCTAssertNil(SettingsView.resolvedPreviewSecondaryLine(settings: singleSettings, currentFrame: frameWithTranslation))
+
+        let dualSettings = AppSettings(displayMode: .dualLine, showTranslation: true)
+        XCTAssertEqual(
+            SettingsView.resolvedPreviewSecondaryLine(settings: dualSettings, currentFrame: frameNoTranslation),
+            "Next line"
+        )
+    }
+
+    // MARK: - 6. Debounced Settings Save & Legacy Repository Migration
+
+    func testDebouncedSettingsSaveFlushesOnStopAndLegacyUpdateRepositoryIgnored() async throws {
+        let defaults = makeIsolatedDefaults()
+        let model = AppModel(
+            monitor: SpotifyPlaybackMonitor(bridge: MockSpotifyBridge()),
+            lyricsService: LyricsService(providers: [], cache: makeLyricsCache()),
+            networkMonitor: MockNetworkMonitor(),
+            userDefaults: defaults,
+            settingsSaveDebounceNanoseconds: 400_000_000, // 400ms
+            initialUpdateCheckDelayNanoseconds: 3_600_000_000_000
+        )
+
+        // Rapid slider-style mutations should NOT immediately write to UserDefaults.
+        model.settings.fontSize = 26
+        model.settings.fontSize = 28
+        model.settings.fontSize = 34
+        model.settings.backdropOpacity = 0.85
+        XCTAssertEqual(AppSettings.load(from: defaults).fontSize, AppSettings.defaultFontSize)
+
+        // Calling stop() MUST flush pending save synchronously!
+        model.stop()
+        let persisted = AppSettings.load(from: defaults)
+        XCTAssertEqual(persisted.fontSize, 34)
+        XCTAssertEqual(persisted.backdropOpacity, 0.85, accuracy: 0.001)
+
+        // Verify natural debounce flush as well (with short 40ms debounce).
+        let defaults2 = makeIsolatedDefaults()
+        let model2 = AppModel(
+            monitor: SpotifyPlaybackMonitor(bridge: MockSpotifyBridge()),
+            lyricsService: LyricsService(providers: [], cache: makeLyricsCache()),
+            networkMonitor: MockNetworkMonitor(),
+            userDefaults: defaults2,
+            settingsSaveDebounceNanoseconds: 40_000_000,
+            initialUpdateCheckDelayNanoseconds: 3_600_000_000_000
+        )
+        model2.settings.maxOverlayWidth = 960
+        XCTAssertEqual(AppSettings.load(from: defaults2).maxOverlayWidth, AppSettings.defaultOverlayWidth)
+        let savedAfterDebounce = await waitUntil { AppSettings.load(from: defaults2).maxOverlayWidth == 960 }
+        XCTAssertTrue(savedAfterDebounce)
+        model2.stop()
+
+        // Verify legacy JSON with `updateRepository` decodes silently and re-encoding omits `updateRepository`.
+        let legacyJSON = """
+        {
+            "fontSize": 30,
+            "autoCheckUpdates": false,
+            "updateRepository": "attacker/evil-fork"
+        }
+        """.data(using: .utf8)!
+        let decoded = try JSONDecoder().decode(AppSettings.self, from: legacyJSON)
+        XCTAssertEqual(decoded.fontSize, 30)
+        XCTAssertFalse(decoded.autoCheckUpdates)
+
+        let reencoded = try JSONEncoder().encode(decoded)
+        let reencodedString = String(decoding: reencoded, as: UTF8.self)
+        XCTAssertFalse(reencodedString.contains("updateRepository"), "Encoded AppSettings must not emit removed updateRepository key")
+    }
+
+    // MARK: - 7. Update State Machine, Re-entrancy Guard, canAutoInstall & Periodic Check
+
+    func testUpdateStateMachineReentrancyCanAutoInstallErrorSurfacingAndPeriodicCheck() async {
+        let archToken = UpdateArchitecture.current.rawValue
+        let requestCount = OSAllocatedUnfairLock(initialState: 0)
+        let requestedPaths = OSAllocatedUnfairLock<[String]>(initialState: [])
+
+        let releaseJSON = """
+        {
+          "tag_name": "v0.2.0",
+          "name": "Lyrift 0.2.0",
+          "body": "Improvements",
+          "html_url": "https://github.com/JoyceMkm/Lyrift/releases/tag/v0.2.0",
+          "assets": [
+            {
+              "name": "Lyrift-0.2.0-\(archToken).dmg",
+              "browser_download_url": "https://github.com/JoyceMkm/Lyrift/releases/download/v0.2.0/Lyrift-0.2.0-\(archToken).dmg"
+            },
+            {
+              "name": "Lyrift-0.2.0-\(archToken).dmg.sha256",
+              "browser_download_url": "https://github.com/JoyceMkm/Lyrift/releases/download/v0.2.0/Lyrift-0.2.0-\(archToken).dmg.sha256"
+            }
+          ]
+        }
+        """
+
+        let downloadCount = OSAllocatedUnfairLock(initialState: 0)
+        let session = makeMockURLSession { request in
+            let url = request.url!
+            if url.host == "api.github.com" {
+                requestCount.withLock { $0 += 1 }
+                requestedPaths.withLock { $0.append(url.path) }
+                let resp = HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!
+                return (resp, Data(releaseJSON.utf8))
+            }
+            // Simulate slow/failing DMG download when installer runs.
+            downloadCount.withLock { $0 += 1 }
+            Thread.sleep(forTimeInterval: 0.12)
+            let resp = HTTPURLResponse(url: url, statusCode: 500, httpVersion: nil, headerFields: nil)!
+            return (resp, Data("server error".utf8))
+        }
+
+        // Create a dummy writable `.app` bundle so pre-flight target validation passes and hits the download stage.
+        let dummyApp = makeTempDir().appendingPathComponent("Lyrift.app", isDirectory: true)
+        try? FileManager.default.createDirectory(at: dummyApp, withIntermediateDirectories: true)
+
+        var openedURLs: [URL] = []
+        let model = AppModel(
+            monitor: SpotifyPlaybackMonitor(bridge: MockSpotifyBridge()),
+            lyricsService: LyricsService(providers: [], cache: makeLyricsCache()),
+            updateService: UpdateService(session: session),
+            updateInstaller: UpdateInstaller(session: session),
+            networkMonitor: MockNetworkMonitor(),
+            userDefaults: makeIsolatedDefaults(),
+            initialUpdateCheckDelayNanoseconds: 25_000_000,
+            periodicUpdateCheckIntervalNanoseconds: 60_000_000,
+            currentVersionProvider: { SemanticVersion(major: 0, minor: 1, patch: 0) },
+            updateTargetAppURL: dummyApp,
+            terminateApp: {},
+            openURL: { openedURLs.append($0) }
+        )
+
+        // 1. Manual checkForUpdates always targets UpdateService.defaultRepository and surfaces .available.
+        model.checkForUpdates(silent: false)
+        let gotAvailable = await waitUntil {
+            if case .available = model.updateState { return true }
+            return false
+        }
+        XCTAssertTrue(gotAvailable)
+        XCTAssertEqual(requestedPaths.withLock { $0.first }, "/repos/\(UpdateService.defaultRepository)/releases/latest")
+
+        guard case let .available(release) = model.updateState else {
+            return XCTFail("Expected .available")
+        }
+        XCTAssertTrue(release.canAutoInstall)
+
+        // 2. installUpdate re-entrancy guard: second call while .installing must be ignored!
+        model.installUpdate(release)
+        if case .installing = model.updateState {
+            // Expected immediate transition into .installing
+        } else {
+            XCTFail("Expected immediate .installing state")
+        }
+        model.installUpdate(release) // Re-entrant call -> must be ignored!
+        model.checkForUpdates(silent: false) // Check while installing -> must also be ignored!
+
+        // Wait for installer failure (checksum/DMG download error) -> surfaces .failed visibly!
+        let gotFailed = await waitUntil {
+            if case .failed = model.updateState { return true }
+            return false
+        }
+        XCTAssertTrue(gotFailed)
+        XCTAssertEqual(downloadCount.withLock { $0 }, 1, "Re-entrant installUpdate must not trigger duplicate downloads")
+
+        // Dismiss clears .failed back to .idle.
+        model.dismissUpdateError()
+        XCTAssertEqual(model.updateState, .idle)
+
+        // 3. Release with canAutoInstall == false opens release page instead of failing install!
+        let manualRelease = ReleaseInfo(
+            tagName: "v0.3.0",
+            version: SemanticVersion(major: 0, minor: 3, patch: 0),
+            title: "Lyrift 0.3.0",
+            notes: "",
+            htmlURL: URL(string: "https://github.com/JoyceMkm/Lyrift/releases/tag/v0.3.0")!,
+            dmgDownloadURL: nil,
+            dmgFileName: nil,
+            sha256DownloadURL: nil,
+            publishedAt: nil
+        )
+        XCTAssertFalse(manualRelease.canAutoInstall)
+        model.installUpdate(manualRelease)
+        XCTAssertEqual(openedURLs, [manualRelease.htmlURL])
+        XCTAssertEqual(model.updateState, .idle)
+
+        // 4. Periodic update task checks on launch + periodically, and stops cleanly on stop().
+        let countBeforeStart = requestCount.withLock { $0 }
+        model.settings.autoCheckUpdates = true
+        model.start()
+        let gotPeriodicChecks = await waitUntil { requestCount.withLock { $0 } >= countBeforeStart + 2 }
+        XCTAssertTrue(gotPeriodicChecks, "Periodic update task should run launch check and subsequent interval check")
+
+        model.stop()
+        let countAfterStop = requestCount.withLock { $0 }
+        try? await Task.sleep(nanoseconds: 140_000_000)
+        XCTAssertEqual(requestCount.withLock { $0 }, countAfterStop, "stop() must cancel periodic update task cleanly")
+    }
+
+    // MARK: - 8. Playback Control Error Surfacing
+
+    func testPlaybackControlsSurfaceErrorsInsteadOfSilentTry() async {
+        let bridge = MockSpotifyBridge()
+        let monitor = SpotifyPlaybackMonitor(bridge: bridge)
+        let model = AppModel(
+            monitor: monitor,
+            lyricsService: LyricsService(providers: [], cache: makeLyricsCache()),
+            networkMonitor: MockNetworkMonitor(),
+            userDefaults: makeIsolatedDefaults(),
+            initialUpdateCheckDelayNanoseconds: 3_600_000_000_000
+        )
+
+        bridge.setControlErrors(playPause: SpotifyBridgeError.automationPermissionDenied)
+        model.playPause()
+        let denied = await waitUntil { model.isAutomationPermissionDenied }
+        XCTAssertTrue(denied)
+
+        bridge.setControlErrors(nextTrack: SpotifyBridgeError.scriptExecutionFailed("Timed out (-1712)"))
+        model.nextTrack()
+        let gotBridgeErr = await waitUntil { model.lastBridgeError?.contains("-1712") == true }
+        XCTAssertTrue(gotBridgeErr)
+
+        bridge.setControlErrors()
+        model.previousTrack()
+        let cleared = await waitUntil { !model.isAutomationPermissionDenied && model.lastBridgeError == nil }
+        XCTAssertTrue(cleared)
+    }
+
+    // MARK: - 9. Bilingual Localization (en + zh-Hans)
+
+    func testBilingualLocalizationEnglishAndSimplifiedChinese() {
+        // Language resolution rules
+        XCTAssertEqual(AppLanguage.resolve(preferredLanguages: ["en-US", "zh-Hans-CN"]), .english)
+        XCTAssertEqual(AppLanguage.resolve(preferredLanguages: ["zh-Hans-CN", "en-US"]), .simplifiedChinese)
+        XCTAssertEqual(AppLanguage.resolve(preferredLanguages: ["zh-Hant-TW"]), .simplifiedChinese)
+        XCTAssertEqual(AppLanguage.resolve(preferredLanguages: ["ja-JP", "zh-Hans"]), .simplifiedChinese)
+        XCTAssertEqual(AppLanguage.resolve(preferredLanguages: ["fr-FR", "de-DE"]), .english)
+        XCTAssertEqual(AppLanguage.resolve(preferredLanguages: []), .english)
+
+        func containsCJK(_ text: String) -> Bool {
+            text.unicodeScalars.contains { scalar in
+                (0x4E00...0x9FFF).contains(scalar.value)
+            }
+        }
+
+        // Collect representative strings across LyriftCore models, errors, and LyriftApp UI.
+        func collectStrings() -> [String] {
+            var values: [String] = []
+            values += LyricsDisplayMode.allCases.map(\.title)
+            values += BackdropStyle.allCases.map(\.title)
+            values += TextEffectStyle.allCases.map(\.title)
+            values += ProviderPreference.allCases.map(\.title)
+            values += LyricsFontFamily.allCases.map(\.title)
+            values += LyricsFontWeight.allCases.map(\.title)
+            values += AccentColorPreset.allCases.map(\.title)
+            values.append(LyricsProviderID.netease.displayName)
+
+            values.append(SpotifyBridgeError.notRunning.localizedDescription)
+            values.append(SpotifyBridgeError.automationPermissionDenied.localizedDescription)
+            values.append(SpotifyBridgeError.scriptExecutionFailed("x").localizedDescription)
+            values.append(LyricsProviderError.apiError(provider: .netease, code: 400, message: "bad").localizedDescription)
+            values.append(LyricsProviderError.invalidResponse(provider: .lrclib).localizedDescription)
+            values.append(UpdateError.missingDownloadAsset.localizedDescription)
+            values.append(UpdateError.missingChecksumAsset.localizedDescription)
+            values.append(UpdateError.checksumMismatch(expected: "a", actual: "b").localizedDescription)
+            values.append(UpdateError.appTranslocated("/tmp/x").localizedDescription)
+
+            values += [
+                L10n.Overlay.waitingForSpotify,
+                L10n.Overlay.instrumentalTitle,
+                L10n.Overlay.lyricsFetchFailedHint,
+                L10n.Overlay.podcastStatus,
+                L10n.Overlay.advertisementStatus,
+                L10n.MenuBar.permissionTitle,
+                L10n.MenuBar.showLyrics,
+                L10n.MenuBar.clickThrough,
+                L10n.MenuBar.sourceFailed,
+                L10n.MenuBar.sourcePodcast,
+                L10n.Update.updateFailedTitle,
+                L10n.Update.openReleasePageButton,
+                L10n.Update.stageDownloading(50),
+                L10n.Settings.windowTitle,
+                L10n.Settings.tabAppearance,
+                L10n.Settings.tabGeneral,
+                L10n.Settings.cachedTrackCount(3),
+                L10n.Settings.autoCheckUpdates
+            ]
+            return values
+        }
+
+        let enStrings = L10n.withLanguage(.english) { collectStrings() }
+        let zhStrings = L10n.withLanguage(.simplifiedChinese) { collectStrings() }
+
+        XCTAssertEqual(enStrings.count, zhStrings.count)
+        for (en, zh) in zip(enStrings, zhStrings) {
+            XCTAssertFalse(en.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            XCTAssertFalse(zh.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            XCTAssertFalse(containsCJK(en), "English localization must not contain CJK characters: '\(en)'")
+            XCTAssertTrue(containsCJK(zh), "Simplified Chinese localization should contain CJK characters: '\(zh)'")
+            XCTAssertNotEqual(en, zh)
+        }
+    }
+}
