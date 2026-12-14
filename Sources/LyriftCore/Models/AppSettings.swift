@@ -121,7 +121,14 @@ public struct RGBAColor: Codable, Equatable, Hashable, Sendable {
     }
 
     public static let pureWhite = RGBAColor(red: 1.0, green: 1.0, blue: 1.0, alpha: 1.0)
-    public static let softSecondary = RGBAColor(red: 1.0, green: 1.0, blue: 1.0, alpha: 0.74)
+    public static let softSecondary = RGBAColor(red: 1.0, green: 1.0, blue: 1.0, alpha: 0.76)
+
+    public func isApproximatelyEqual(to other: RGBAColor, tolerance: Double = 0.01) -> Bool {
+        abs(red - other.red) <= tolerance
+            && abs(green - other.green) <= tolerance
+            && abs(blue - other.blue) <= tolerance
+            && abs(alpha - other.alpha) <= tolerance
+    }
 }
 
 public enum AccentColorPreset: String, Codable, CaseIterable, Sendable, Identifiable {
@@ -154,12 +161,130 @@ public enum AccentColorPreset: String, Codable, CaseIterable, Sendable, Identifi
     }
 }
 
+public enum LyricsStylePreset: String, Codable, CaseIterable, Sendable, Identifiable {
+    case frostedGlass
+    case cinemaSubtitle
+    case minimalFloat
+    case warmVinyl
+    case coolMist
+
+    public var id: String { rawValue }
+
+    public var title: String {
+        switch self {
+        case .frostedGlass: return L10n.Presets.frostedGlassTitle
+        case .cinemaSubtitle: return L10n.Presets.cinemaSubtitleTitle
+        case .minimalFloat: return L10n.Presets.minimalFloatTitle
+        case .warmVinyl: return L10n.Presets.warmVinylTitle
+        case .coolMist: return L10n.Presets.coolMistTitle
+        }
+    }
+
+    public var subtitle: String {
+        switch self {
+        case .frostedGlass: return L10n.Presets.frostedGlassSubtitle
+        case .cinemaSubtitle: return L10n.Presets.cinemaSubtitleSubtitle
+        case .minimalFloat: return L10n.Presets.minimalFloatSubtitle
+        case .warmVinyl: return L10n.Presets.warmVinylSubtitle
+        case .coolMist: return L10n.Presets.coolMistSubtitle
+        }
+    }
+
+    public var backdropStyle: BackdropStyle {
+        switch self {
+        case .frostedGlass, .warmVinyl, .coolMist:
+            return .frostedPill
+        case .cinemaSubtitle, .minimalFloat:
+            return .shadowTextOnly
+        }
+    }
+
+    public var textEffect: TextEffectStyle {
+        switch self {
+        case .cinemaSubtitle:
+            return .crispOutline
+        case .frostedGlass, .minimalFloat, .warmVinyl, .coolMist:
+            return .softShadow
+        }
+    }
+
+    public var fontFamily: LyricsFontFamily {
+        switch self {
+        case .frostedGlass, .coolMist:
+            return .rounded
+        case .cinemaSubtitle:
+            return .system
+        case .minimalFloat:
+            return .pingFang
+        case .warmVinyl:
+            return .serif
+        }
+    }
+
+    public var fontWeight: LyricsFontWeight {
+        switch self {
+        case .frostedGlass, .cinemaSubtitle, .warmVinyl:
+            return .semibold
+        case .minimalFloat, .coolMist:
+            return .medium
+        }
+    }
+
+    public var fontSize: Double {
+        switch self {
+        case .frostedGlass: return 24
+        case .cinemaSubtitle: return 26
+        case .minimalFloat: return 23
+        case .warmVinyl: return 25
+        case .coolMist: return 24
+        }
+    }
+
+    public var backdropOpacity: Double {
+        switch self {
+        case .frostedGlass: return 0.68
+        case .cinemaSubtitle: return 0.68
+        case .minimalFloat: return 0.68
+        case .warmVinyl: return 0.76
+        case .coolMist: return 0.60
+        }
+    }
+
+    public var primaryColor: RGBAColor {
+        switch self {
+        case .frostedGlass, .minimalFloat:
+            return .pureWhite
+        case .cinemaSubtitle:
+            return RGBAColor(red: 0.99, green: 0.98, blue: 0.94, alpha: 1.0)
+        case .warmVinyl:
+            return RGBAColor(red: 1.0, green: 0.89, blue: 0.62, alpha: 1.0)
+        case .coolMist:
+            return RGBAColor(red: 0.88, green: 0.95, blue: 1.0, alpha: 1.0)
+        }
+    }
+
+    public var secondaryColor: RGBAColor {
+        switch self {
+        case .frostedGlass:
+            return RGBAColor(red: 1.0, green: 1.0, blue: 1.0, alpha: 0.76)
+        case .cinemaSubtitle:
+            return RGBAColor(red: 0.99, green: 0.98, blue: 0.94, alpha: 0.78)
+        case .minimalFloat:
+            return RGBAColor(red: 1.0, green: 1.0, blue: 1.0, alpha: 0.72)
+        case .warmVinyl:
+            return RGBAColor(red: 1.0, green: 0.94, blue: 0.80, alpha: 0.74)
+        case .coolMist:
+            return RGBAColor(red: 0.88, green: 0.95, blue: 1.0, alpha: 0.72)
+        }
+    }
+}
+
 public struct AppSettings: Codable, Equatable, Sendable {
     public static let minFontSize: Double = 14
     public static let maxFontSize: Double = 60
     public static let defaultFontSize: Double = 24
     public static let backdropOpacityRange: ClosedRange<Double> = 0.2...0.95
-    public static let defaultBackdropOpacity: Double = 0.72
+    public static let defaultBackdropOpacity: Double = 0.68
     public static let overlayWidthRange: ClosedRange<Double> = 420...1400
     public static let defaultOverlayWidth: Double = 780
 
@@ -198,8 +323,8 @@ public struct AppSettings: Codable, Equatable, Sendable {
         fontFamily: LyricsFontFamily = .rounded,
         fontWeight: LyricsFontWeight = .semibold,
         fontSize: Double = AppSettings.defaultFontSize,
-        backdropOpacity: Double = 0.72,
-        maxOverlayWidth: Double = 780,
+        backdropOpacity: Double = AppSettings.defaultBackdropOpacity,
+        maxOverlayWidth: Double = AppSettings.defaultOverlayWidth,
         primaryColor: RGBAColor = .pureWhite,
         secondaryColor: RGBAColor = .softSecondary,
         providerPreference: ProviderPreference = .auto,
@@ -222,6 +347,38 @@ public struct AppSettings: Codable, Equatable, Sendable {
         self.secondaryColor = secondaryColor
         self.providerPreference = providerPreference
         self.autoCheckUpdates = autoCheckUpdates
+    }
+
+    public mutating func apply(preset: LyricsStylePreset) {
+        backdropStyle = preset.backdropStyle
+        textEffect = preset.textEffect
+        fontFamily = preset.fontFamily
+        fontWeight = preset.fontWeight
+        fontSize = Self.clamp(preset.fontSize, to: Self.minFontSize...Self.maxFontSize, fallback: Self.defaultFontSize)
+        backdropOpacity = Self.clamp(preset.backdropOpacity, to: Self.backdropOpacityRange, fallback: Self.defaultBackdropOpacity)
+        primaryColor = preset.primaryColor
+        secondaryColor = preset.secondaryColor
+    }
+
+    public var matchingStylePreset: LyricsStylePreset? {
+        let tolerance = 0.01
+        return LyricsStylePreset.allCases.first { preset in
+            backdropStyle == preset.backdropStyle
+                && textEffect == preset.textEffect
+                && fontFamily == preset.fontFamily
+                && fontWeight == preset.fontWeight
+                && abs(fontSize - preset.fontSize) <= tolerance
+                && abs(backdropOpacity - preset.backdropOpacity) <= tolerance
+                && primaryColor.isApproximatelyEqual(to: preset.primaryColor, tolerance: tolerance)
+                && secondaryColor.isApproximatelyEqual(to: preset.secondaryColor, tolerance: tolerance)
+        }
+    }
+
+    public mutating func restoreDefaultAppearance() {
+        apply(preset: .frostedGlass)
+        displayMode = .dualLine
+        showTranslation = true
+        maxOverlayWidth = Self.defaultOverlayWidth
     }
 
     private enum CodingKeys: String, CodingKey {

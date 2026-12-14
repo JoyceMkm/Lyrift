@@ -94,6 +94,67 @@ private final class MockNetworkMonitor: NetworkPathMonitoring, Sendable {
     }
 }
 
+private enum MockLaunchAtLoginError: Error, LocalizedError {
+    case permissionDenied
+
+    var errorDescription: String? {
+        "Unable to register login item"
+    }
+}
+
+private final class MockLaunchAtLoginService: LaunchAtLoginControlling, Sendable {
+    private struct State {
+        var currentStatus: LaunchAtLoginStatus
+        var nextStatusOverride: LaunchAtLoginStatus?
+        var nextError: Error?
+        var calls: [Bool] = []
+    }
+
+    private let lock: OSAllocatedUnfairLock<State>
+
+    init(initialStatus: LaunchAtLoginStatus = .disabled) {
+        self.lock = OSAllocatedUnfairLock(initialState: State(currentStatus: initialStatus))
+    }
+
+    var recordedCalls: [Bool] {
+        lock.withLock { $0.calls }
+    }
+
+    func setCurrentStatus(_ status: LaunchAtLoginStatus) {
+        lock.withLock { $0.currentStatus = status }
+    }
+
+    func setNextBehavior(status: LaunchAtLoginStatus? = nil, error: Error? = nil) {
+        lock.withLock {
+            $0.nextStatusOverride = status
+            $0.nextError = error
+        }
+    }
+
+    func status() -> LaunchAtLoginStatus {
+        lock.withLock { $0.currentStatus }
+    }
+
+    func setEnabled(_ enabled: Bool) throws -> LaunchAtLoginStatus {
+        try lock.withLock { state in
+            state.calls.append(enabled)
+            if let error = state.nextError {
+                state.nextError = nil
+                throw error
+            }
+            let updated: LaunchAtLoginStatus
+            if let override = state.nextStatusOverride {
+                updated = override
+                state.nextStatusOverride = nil
+            } else {
+                updated = enabled ? .enabled : .disabled
+            }
+            state.currentStatus = updated
+            return updated
+        }
+    }
+}
+
 private final class StubLyricsProvider: LyricsProvider, Sendable {
     let id: LyricsProviderID
     private let lock = OSAllocatedUnfairLock(initialState: 0)
@@ -1011,6 +1072,8 @@ final class AppModelTests: XCTestCase {
             values += LyricsFontFamily.allCases.map(\.title)
             values += LyricsFontWeight.allCases.map(\.title)
             values += AccentColorPreset.allCases.map(\.title)
+            values += LyricsStylePreset.allCases.map(\.title)
+            values += LyricsStylePreset.allCases.map(\.subtitle)
             values.append(LyricsProviderID.netease.displayName)
 
             values.append(SpotifyBridgeError.notRunning.localizedDescription)
@@ -1024,8 +1087,12 @@ final class AppModelTests: XCTestCase {
             values.append(UpdateError.appTranslocated("/tmp/x").localizedDescription)
 
             values += [
+                L10n.Presets.sectionTitle,
+                L10n.Presets.restoreDefaults,
+                L10n.Presets.custom,
                 L10n.Overlay.waitingForSpotify,
                 L10n.Overlay.instrumentalTitle,
+                L10n.Overlay.dragToMoveHint,
                 L10n.Overlay.lyricsFetchFailedHint,
                 L10n.Overlay.podcastStatus,
                 L10n.Overlay.advertisementStatus,
@@ -1034,12 +1101,39 @@ final class AppModelTests: XCTestCase {
                 L10n.MenuBar.clickThrough,
                 L10n.MenuBar.sourceFailed,
                 L10n.MenuBar.sourcePodcast,
+                L10n.MenuBar.statusPlaying,
+                L10n.MenuBar.statusPaused,
+                L10n.MenuBar.statusIdle,
+                L10n.MenuBar.tileLyricsVisible,
+                L10n.MenuBar.tileLyricsOn,
+                L10n.MenuBar.tileLyricsOff,
+                L10n.MenuBar.tileClickThrough,
+                L10n.MenuBar.tileLocked,
+                L10n.MenuBar.tileUnlocked,
+                L10n.MenuBar.syncOffset,
+                L10n.MenuBar.translationShort,
+                L10n.MenuBar.checkUpdatesHelp,
+                L10n.MenuBar.openSettingsHelp,
                 L10n.Update.updateFailedTitle,
                 L10n.Update.openReleasePageButton,
                 L10n.Update.stageDownloading(50),
                 L10n.Settings.windowTitle,
                 L10n.Settings.tabAppearance,
+                L10n.Settings.tabOverlay,
                 L10n.Settings.tabGeneral,
+                L10n.Settings.wallpaperDark,
+                L10n.Settings.wallpaperLight,
+                L10n.Settings.wallpaperAurora,
+                L10n.Settings.wallpaperStudio,
+                L10n.Settings.sectionSystem,
+                L10n.Settings.launchAtLogin,
+                L10n.Settings.launchAtLoginRequiresApproval,
+                L10n.Settings.launchAtLoginUnbundledHint,
+                L10n.Settings.openLoginItems,
+                L10n.Settings.shortcutsFocusedNote,
+                L10n.Settings.offsetsPreservedNote,
+                L10n.Settings.sectionAboutUpdate,
+                L10n.Settings.checkNow,
                 L10n.Settings.cachedTrackCount(3),
                 L10n.Settings.autoCheckUpdates
             ]
@@ -1057,5 +1151,133 @@ final class AppModelTests: XCTestCase {
             XCTAssertTrue(containsCJK(zh), "Simplified Chinese localization should contain CJK characters: '\(zh)'")
             XCTAssertNotEqual(en, zh)
         }
+    }
+
+    // MARK: - 10. Style Presets, Launch at Login & Design Helpers
+
+    func testAppModelStylePresetsAndRestoreDefaultAppearance() {
+        let defaults = makeIsolatedDefaults()
+        let model = AppModel(
+            monitor: SpotifyPlaybackMonitor(bridge: MockSpotifyBridge()),
+            lyricsService: LyricsService(providers: [], cache: makeLyricsCache()),
+            networkMonitor: MockNetworkMonitor(),
+            launchAtLoginService: MockLaunchAtLoginService(initialStatus: .disabled),
+            userDefaults: defaults,
+            initialUpdateCheckDelayNanoseconds: 3_600_000_000_000
+        )
+
+        var settingsChangesCount = 0
+        model.onSettingsChanged = { _ in settingsChangesCount += 1 }
+
+        XCTAssertEqual(model.settings.matchingStylePreset, .frostedGlass)
+
+        model.applyStylePreset(.warmVinyl)
+        XCTAssertEqual(model.settings.matchingStylePreset, .warmVinyl)
+        XCTAssertEqual(model.settings.fontFamily, .serif)
+        XCTAssertEqual(model.settings.backdropOpacity, 0.76, accuracy: 0.001)
+        XCTAssertEqual(settingsChangesCount, 1)
+
+        model.settings.displayMode = .singleLine
+        model.settings.showTranslation = false
+        model.settings.maxOverlayWidth = 1040
+        model.settings.hideWhenPaused = true
+
+        model.applyStylePreset(.cinemaSubtitle)
+        XCTAssertEqual(model.settings.matchingStylePreset, .cinemaSubtitle)
+        XCTAssertEqual(model.settings.textEffect, .crispOutline)
+        XCTAssertEqual(model.settings.backdropStyle, .shadowTextOnly)
+
+        model.restoreDefaultAppearance()
+        XCTAssertEqual(model.settings.matchingStylePreset, .frostedGlass)
+        XCTAssertEqual(model.settings.displayMode, .dualLine)
+        XCTAssertTrue(model.settings.showTranslation)
+        XCTAssertEqual(model.settings.maxOverlayWidth, AppSettings.defaultOverlayWidth)
+        XCTAssertTrue(model.settings.hideWhenPaused)
+
+        model.flushPendingSettingsSave()
+        let persisted = AppSettings.load(from: defaults)
+        XCTAssertEqual(persisted.matchingStylePreset, .frostedGlass)
+        XCTAssertTrue(persisted.hideWhenPaused)
+    }
+
+    func testAppModelLaunchAtLoginStatesErrorsAndUnbundledFallback() throws {
+        // SystemLaunchAtLoginService degrades cleanly to `.unavailable` outside a `.app` bundle.
+        let unbundledService = SystemLaunchAtLoginService(bundleURL: URL(fileURLWithPath: "/tmp/Lyrift"))
+        XCTAssertEqual(unbundledService.status(), .unavailable)
+        XCTAssertEqual(try unbundledService.setEnabled(true), .unavailable)
+        XCTAssertEqual(try unbundledService.setEnabled(false), .unavailable)
+
+        let mockLogin = MockLaunchAtLoginService(initialStatus: .disabled)
+        var openedURLs: [URL] = []
+        let model = AppModel(
+            monitor: SpotifyPlaybackMonitor(bridge: MockSpotifyBridge()),
+            lyricsService: LyricsService(providers: [], cache: makeLyricsCache()),
+            networkMonitor: MockNetworkMonitor(),
+            launchAtLoginService: mockLogin,
+            userDefaults: makeIsolatedDefaults(),
+            initialUpdateCheckDelayNanoseconds: 3_600_000_000_000,
+            openURL: { openedURLs.append($0) }
+        )
+
+        XCTAssertEqual(model.launchAtLoginStatus, .disabled)
+        XCTAssertFalse(model.isLaunchAtLoginEnabled)
+        XCTAssertNil(model.lastLaunchAtLoginError)
+
+        // Enable -> .enabled
+        model.setLaunchAtLogin(true)
+        XCTAssertEqual(model.launchAtLoginStatus, .enabled)
+        XCTAssertTrue(model.isLaunchAtLoginEnabled)
+        XCTAssertNil(model.lastLaunchAtLoginError)
+
+        // Disable -> .disabled
+        model.setLaunchAtLogin(false)
+        XCTAssertEqual(model.launchAtLoginStatus, .disabled)
+        XCTAssertFalse(model.isLaunchAtLoginEnabled)
+
+        // Enable requiring user approval -> .requiresApproval
+        mockLogin.setNextBehavior(status: .requiresApproval)
+        model.setLaunchAtLogin(true)
+        XCTAssertEqual(model.launchAtLoginStatus, .requiresApproval)
+        XCTAssertFalse(model.isLaunchAtLoginEnabled)
+        XCTAssertNil(model.lastLaunchAtLoginError)
+
+        // Opening Login Items Settings forwards the macOS System Settings deep link.
+        model.openLoginItemsSettings()
+        XCTAssertEqual(
+            openedURLs.last?.absoluteString,
+            "x-apple.systempreferences:com.apple.LoginItems-Settings.extension"
+        )
+
+        // Error handling surfaces localized error and syncs status from service.
+        mockLogin.setCurrentStatus(.disabled)
+        mockLogin.setNextBehavior(error: MockLaunchAtLoginError.permissionDenied)
+        model.setLaunchAtLogin(true)
+        XCTAssertEqual(model.launchAtLoginStatus, .disabled)
+        XCTAssertEqual(model.lastLaunchAtLoginError, MockLaunchAtLoginError.permissionDenied.localizedDescription)
+
+        // External approval followed by refresh clears error and updates status.
+        mockLogin.setCurrentStatus(.enabled)
+        model.refreshLaunchAtLoginStatus()
+        XCTAssertEqual(model.launchAtLoginStatus, .enabled)
+        XCTAssertTrue(model.isLaunchAtLoginEnabled)
+        XCTAssertNil(model.lastLaunchAtLoginError)
+
+        // Opening Settings refreshes Launch at Login status automatically.
+        mockLogin.setCurrentStatus(.unavailable)
+        model.isSettingsWindowOpen = true
+        XCTAssertEqual(model.launchAtLoginStatus, .unavailable)
+        XCTAssertFalse(model.isLaunchAtLoginEnabled)
+        model.isSettingsWindowOpen = false
+
+        XCTAssertEqual(mockLogin.recordedCalls, [true, false, true, true])
+    }
+
+    func testPlaybackProgressMicroBarTimeFormatting() {
+        XCTAssertEqual(PlaybackProgressMicroBar.formatTime(0), "0:00")
+        XCTAssertEqual(PlaybackProgressMicroBar.formatTime(-5), "0:00")
+        XCTAssertEqual(PlaybackProgressMicroBar.formatTime(.nan), "0:00")
+        XCTAssertEqual(PlaybackProgressMicroBar.formatTime(9), "0:09")
+        XCTAssertEqual(PlaybackProgressMicroBar.formatTime(65.8), "1:05")
+        XCTAssertEqual(PlaybackProgressMicroBar.formatTime(3661), "1:01:01")
     }
 }

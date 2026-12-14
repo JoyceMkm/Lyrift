@@ -90,6 +90,39 @@ public enum L10n {
         public static var providerNetEaseName: String { text(en: "NetEase Music", zhHans: "网易云音乐") }
     }
 
+    // MARK: - Style Presets
+
+    public enum Presets {
+        public static var sectionTitle: String { text(en: "Style Presets", zhHans: "风格预设") }
+        public static var restoreDefaults: String { text(en: "Restore Defaults", zhHans: "恢复默认") }
+        public static var custom: String { text(en: "Custom", zhHans: "自定义") }
+
+        public static var frostedGlassTitle: String { text(en: "Frosted Glass", zhHans: "通透毛玻璃") }
+        public static var frostedGlassSubtitle: String {
+            text(en: "Translucent Apple Music glass", zhHans: "细腻通透的原生毛玻璃")
+        }
+
+        public static var cinemaSubtitleTitle: String { text(en: "Cinema", zhHans: "电影字幕") }
+        public static var cinemaSubtitleSubtitle: String {
+            text(en: "Crisp outlined film captions", zhHans: "清晰描边的影院字幕")
+        }
+
+        public static var minimalFloatTitle: String { text(en: "Minimal", zhHans: "极简悬浮") }
+        public static var minimalFloatSubtitle: String {
+            text(en: "Airy floating text, no backdrop", zhHans: "无背景轻盈悬浮文字")
+        }
+
+        public static var warmVinylTitle: String { text(en: "Warm Vinyl", zhHans: "黑胶暖金") }
+        public static var warmVinylSubtitle: String {
+            text(en: "Warm gold serif tones", zhHans: "复古暖金衬线质感")
+        }
+
+        public static var coolMistTitle: String { text(en: "Cool Mist", zhHans: "冰雾蓝调") }
+        public static var coolMistSubtitle: String {
+            text(en: "Airy ice-blue frosted pill", zhHans: "清透冰蓝轻柔胶囊")
+        }
+    }
+
     // MARK: - Core Errors
 
     public enum Errors {
@@ -305,6 +338,9 @@ public enum L10n {
         public static var dragHint: String {
             text(en: "Drag to reposition, double-click for Settings", zhHans: "拖动可调整位置，双击打开设置")
         }
+        public static var dragToMoveHint: String {
+            text(en: "Drag to move · Double-click for Settings", zhHans: "拖动调整位置 · 双击打开设置")
+        }
         public static var searchingLyrics: String { text(en: "Searching for lyrics…", zhHans: "搜索歌词中…") }
         public static var noSyncedLyrics: String { text(en: "No synced lyrics", zhHans: "无同步歌词") }
         public static var plainLyricsNotice: String { text(en: "No timed lyrics available", zhHans: "无时间轴歌词") }
@@ -377,6 +413,22 @@ public enum L10n {
         public static var tagCached: String { text(en: "Cached", zhHans: "缓存") }
 
         public static var lyricsFailedBannerTitle: String { text(en: "Couldn't load lyrics", zhHans: "歌词获取失败") }
+
+        public static var statusPlaying: String { text(en: "Playing", zhHans: "播放中") }
+        public static var statusPaused: String { text(en: "Paused", zhHans: "已暂停") }
+        public static var statusIdle: String { text(en: "Idle", zhHans: "待机") }
+
+        public static var tileLyricsVisible: String { text(en: "Lyrics", zhHans: "悬浮歌词") }
+        public static var tileLyricsOn: String { text(en: "Visible", zhHans: "已显示") }
+        public static var tileLyricsOff: String { text(en: "Hidden", zhHans: "已隐藏") }
+        public static var tileClickThrough: String { text(en: "Click-Through", zhHans: "鼠标穿透") }
+        public static var tileLocked: String { text(en: "Locked · ⌥ Drag", zhHans: "已锁定 · ⌥ 拖动") }
+        public static var tileUnlocked: String { text(en: "Draggable", zhHans: "可拖动") }
+
+        public static var syncOffset: String { text(en: "Timing Offset", zhHans: "时间偏移") }
+        public static var translationShort: String { text(en: "Translation", zhHans: "翻译") }
+        public static var checkUpdatesHelp: String { text(en: "Check for Updates", zhHans: "检查更新") }
+        public static var openSettingsHelp: String { text(en: "Settings (⌘,)", zhHans: "偏好设置 (⌘,)") }
     }
 
     // MARK: - Software Updates UI
@@ -420,7 +472,13 @@ public enum L10n {
     public enum Settings {
         public static var windowTitle: String { text(en: "Lyrift Settings", zhHans: "Lyrift 设置") }
         public static var tabAppearance: String { text(en: "Appearance", zhHans: "外观") }
+        public static var tabOverlay: String { text(en: "Overlay", zhHans: "悬浮窗") }
         public static var tabGeneral: String { text(en: "General", zhHans: "通用") }
+
+        public static var wallpaperDark: String { text(en: "Dark", zhHans: "深色") }
+        public static var wallpaperLight: String { text(en: "Light", zhHans: "浅色") }
+        public static var wallpaperAurora: String { text(en: "Aurora", zhHans: "渐变") }
+        public static var wallpaperStudio: String { text(en: "Studio", zhHans: "纯黑") }
 
         public static var sectionTypography: String { text(en: "Typography", zhHans: "文字") }
         public static var font: String { text(en: "Font", zhHans: "字体") }
@@ -485,5 +543,35 @@ public enum L10n {
         public static var previewSampleTranslation: String {
             text(en: "When the night has come", zhHans: "当夜幕悄然降临")
         }
+
+        public static var sectionSystem: String { text(en: "System", zhHans: "系统") }
+        public static var launchAtLogin: String { text(en: "Launch at Login", zhHans: "开机自动启动") }
+        public static var launchAtLoginRequiresApproval: String {
+            text(
+                en: "Needs approval in System Settings → Login Items",
+                zhHans: "需在「系统设置 → 登录项」中允许"
+            )
+        }
+        public static var launchAtLoginUnbundledHint: String {
+            text(
+                en: "Available when running from installed Lyrift.app",
+                zhHans: "需从已安装的 Lyrift.app 运行以启用"
+            )
+        }
+        public static var openLoginItems: String { text(en: "Open Login Items", zhHans: "打开登录项") }
+        public static var shortcutsFocusedNote: String {
+            text(
+                en: "⌘ shortcuts apply while a Lyrift window is focused",
+                zhHans: "⌘ 快捷键在 Lyrift 窗口聚焦时生效"
+            )
+        }
+        public static var offsetsPreservedNote: String {
+            text(
+                en: "Per-track timing offsets are preserved",
+                zhHans: "单曲时间偏移记录会保留"
+            )
+        }
+        public static var sectionAboutUpdate: String { text(en: "Software Update", zhHans: "软件更新") }
+        public static var checkNow: String { text(en: "Check Now", zhHans: "立即检查") }
     }
 }

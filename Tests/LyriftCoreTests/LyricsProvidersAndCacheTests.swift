@@ -919,4 +919,160 @@ final class LyricsProvidersAndCacheTests: XCTestCase {
         XCTAssertEqual(decoded.fontWeight, .semibold)
         XCTAssertEqual(decoded.secondaryColor, .softSecondary)
     }
+
+    func testLyricsStylePresetsApplyMatchToleranceRestoreDefaultsAndCodableCompatibility() throws {
+        XCTAssertEqual(
+            LyricsStylePreset.allCases,
+            [.frostedGlass, .cinemaSubtitle, .minimalFloat, .warmVinyl, .coolMist]
+        )
+
+        // Default AppSettings matches `.frostedGlass` optical glass out of the box.
+        let fresh = AppSettings()
+        XCTAssertEqual(fresh.matchingStylePreset, .frostedGlass)
+        XCTAssertEqual(fresh.backdropOpacity, 0.68, accuracy: 0.001)
+        XCTAssertEqual(fresh.secondaryColor, RGBAColor(red: 1, green: 1, blue: 1, alpha: 0.76))
+
+        // Verify calibrated visual specs for all 5 presets, apply/match round-trip, and non-visual preservation.
+        for preset in LyricsStylePreset.allCases {
+            var settings = AppSettings(
+                isOverlayVisible: false,
+                isClickThroughLocked: false,
+                hideWhenPaused: true,
+                showOverFullscreen: false,
+                displayMode: .singleLine,
+                showTranslation: false,
+                maxOverlayWidth: 960,
+                providerPreference: .neteaseFirst,
+                autoCheckUpdates: false
+            )
+            settings.apply(preset: preset)
+
+            XCTAssertEqual(settings.backdropStyle, preset.backdropStyle)
+            XCTAssertEqual(settings.textEffect, preset.textEffect)
+            XCTAssertEqual(settings.fontFamily, preset.fontFamily)
+            XCTAssertEqual(settings.fontWeight, preset.fontWeight)
+            XCTAssertEqual(settings.fontSize, preset.fontSize, accuracy: 0.001)
+            XCTAssertEqual(settings.backdropOpacity, preset.backdropOpacity, accuracy: 0.001)
+            XCTAssertEqual(settings.primaryColor, preset.primaryColor)
+            XCTAssertEqual(settings.secondaryColor, preset.secondaryColor)
+            XCTAssertEqual(settings.matchingStylePreset, preset)
+
+            // Non-visual settings must be preserved across apply(preset:).
+            XCTAssertFalse(settings.isOverlayVisible)
+            XCTAssertFalse(settings.isClickThroughLocked)
+            XCTAssertTrue(settings.hideWhenPaused)
+            XCTAssertFalse(settings.showOverFullscreen)
+            XCTAssertEqual(settings.displayMode, .singleLine)
+            XCTAssertFalse(settings.showTranslation)
+            XCTAssertEqual(settings.maxOverlayWidth, 960)
+            XCTAssertEqual(settings.providerPreference, .neteaseFirst)
+            XCTAssertFalse(settings.autoCheckUpdates)
+
+            // Float tolerance (<= 0.01) on opacity and color channels still matches preset.
+            var slightlyJittered = settings
+            slightlyJittered.backdropOpacity = preset.backdropOpacity + 0.005
+            slightlyJittered.primaryColor = RGBAColor(
+                red: max(0, preset.primaryColor.red - 0.005),
+                green: preset.primaryColor.green,
+                blue: preset.primaryColor.blue,
+                alpha: preset.primaryColor.alpha
+            )
+            slightlyJittered.secondaryColor = RGBAColor(
+                red: preset.secondaryColor.red,
+                green: preset.secondaryColor.green,
+                blue: preset.secondaryColor.blue,
+                alpha: min(1, preset.secondaryColor.alpha + 0.005)
+            )
+            XCTAssertEqual(slightlyJittered.matchingStylePreset, preset)
+
+            // Larger visual change breaks preset match.
+            var modifiedOpacity = settings
+            modifiedOpacity.backdropOpacity = preset.backdropOpacity > 0.5 ? 0.25 : 0.90
+            XCTAssertNil(modifiedOpacity.matchingStylePreset)
+
+            var modifiedSize = settings
+            modifiedSize.fontSize = preset.fontSize + 4
+            XCTAssertNil(modifiedSize.matchingStylePreset)
+
+            var modifiedColor = settings
+            modifiedColor.primaryColor = RGBAColor(red: 0.1, green: 0.2, blue: 0.3, alpha: 1.0)
+            XCTAssertNil(modifiedColor.matchingStylePreset)
+        }
+
+        // Spot-check key visual specs of individual presets.
+        XCTAssertEqual(LyricsStylePreset.cinemaSubtitle.backdropStyle, .shadowTextOnly)
+        XCTAssertEqual(LyricsStylePreset.cinemaSubtitle.textEffect, .crispOutline)
+        XCTAssertEqual(LyricsStylePreset.cinemaSubtitle.fontSize, 26)
+        XCTAssertEqual(LyricsStylePreset.minimalFloat.fontFamily, .pingFang)
+        XCTAssertEqual(LyricsStylePreset.minimalFloat.fontSize, 23)
+        XCTAssertEqual(LyricsStylePreset.warmVinyl.fontFamily, .serif)
+        XCTAssertEqual(LyricsStylePreset.warmVinyl.backdropOpacity, 0.76, accuracy: 0.001)
+        XCTAssertEqual(LyricsStylePreset.coolMist.backdropOpacity, 0.60, accuracy: 0.001)
+
+        // restoreDefaultAppearance resets visual/layout defaults without clobbering behavior/system preferences.
+        var customized = AppSettings(
+            isOverlayVisible: true,
+            isClickThroughLocked: false,
+            hideWhenPaused: true,
+            showOverFullscreen: false,
+            displayMode: .singleLine,
+            showTranslation: false,
+            maxOverlayWidth: 1120,
+            providerPreference: .lrclibOnly,
+            autoCheckUpdates: false
+        )
+        customized.apply(preset: .warmVinyl)
+        XCTAssertEqual(customized.matchingStylePreset, .warmVinyl)
+
+        customized.restoreDefaultAppearance()
+        XCTAssertEqual(customized.matchingStylePreset, .frostedGlass)
+        XCTAssertEqual(customized.displayMode, .dualLine)
+        XCTAssertTrue(customized.showTranslation)
+        XCTAssertEqual(customized.maxOverlayWidth, AppSettings.defaultOverlayWidth)
+        XCTAssertFalse(customized.isClickThroughLocked)
+        XCTAssertTrue(customized.hideWhenPaused)
+        XCTAssertFalse(customized.showOverFullscreen)
+        XCTAssertEqual(customized.providerPreference, .lrclibOnly)
+        XCTAssertFalse(customized.autoCheckUpdates)
+
+        // UserDefaults Codable round-trip compatibility for saved preset settings + legacy v0.2 JSON.
+        let suiteName = "com.lyrift.coretests.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        var saved = AppSettings()
+        saved.apply(preset: .coolMist)
+        saved.save(to: defaults)
+
+        let reloaded = AppSettings.load(from: defaults)
+        XCTAssertEqual(reloaded, saved)
+        XCTAssertEqual(reloaded.matchingStylePreset, .coolMist)
+
+        // Existing v0.2 UserDefaults JSON decodes cleanly and retains saved values.
+        let v02JSON = """
+        {
+            "isOverlayVisible": true,
+            "isClickThroughLocked": true,
+            "hideWhenPaused": false,
+            "showOverFullscreen": true,
+            "displayMode": "dualLine",
+            "backdropStyle": "frostedPill",
+            "textEffect": "softShadow",
+            "showTranslation": true,
+            "fontFamily": "rounded",
+            "fontWeight": "semibold",
+            "fontSize": 24,
+            "backdropOpacity": 0.72,
+            "maxOverlayWidth": 780,
+            "primaryColor": {"red": 1, "green": 1, "blue": 1, "alpha": 1},
+            "secondaryColor": {"red": 1, "green": 1, "blue": 1, "alpha": 0.74},
+            "providerPreference": "auto",
+            "autoCheckUpdates": true
+        }
+        """.data(using: .utf8)!
+        let decodedV02 = try JSONDecoder().decode(AppSettings.self, from: v02JSON)
+        XCTAssertEqual(decodedV02.backdropOpacity, 0.72, accuracy: 0.001)
+        XCTAssertEqual(decodedV02.secondaryColor.alpha, 0.74, accuracy: 0.001)
+        XCTAssertNil(decodedV02.matchingStylePreset)
+    }
 }

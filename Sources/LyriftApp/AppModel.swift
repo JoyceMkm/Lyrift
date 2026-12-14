@@ -124,6 +124,12 @@ public final class AppModel {
     public private(set) var cachedTrackCount = 0
     public private(set) var updateState: UpdateUIState = .idle
     public private(set) var lastCheckedReleaseURL: URL?
+    public private(set) var launchAtLoginStatus: LaunchAtLoginStatus
+    public private(set) var lastLaunchAtLoginError: String?
+
+    public var isLaunchAtLoginEnabled: Bool {
+        launchAtLoginStatus == .enabled
+    }
 
     public var currentVersion: SemanticVersion {
         currentVersionProvider()
@@ -159,6 +165,10 @@ public final class AppModel {
                 recomputeCurrentFrame(force: true)
             } else if wasVisible && !isVisible {
                 stopRenderTimer()
+            }
+
+            if isSettingsWindowOpen {
+                refreshLaunchAtLoginStatus()
             }
 
             onOverlayVisibilityNeeded?()
@@ -199,6 +209,7 @@ public final class AppModel {
     private let updateService: UpdateService
     private let updateInstaller: UpdateInstaller
     private let networkMonitor: any NetworkPathMonitoring
+    private let launchAtLoginService: any LaunchAtLoginControlling
     private let userDefaults: UserDefaults
     private let settingsSaveDebounceNanoseconds: UInt64
     private let initialUpdateCheckDelayNanoseconds: UInt64
@@ -230,6 +241,7 @@ public final class AppModel {
         updateService: UpdateService = UpdateService(),
         updateInstaller: UpdateInstaller = UpdateInstaller(),
         networkMonitor: any NetworkPathMonitoring = NWNetworkPathMonitor(),
+        launchAtLoginService: any LaunchAtLoginControlling = SystemLaunchAtLoginService(),
         userDefaults: UserDefaults = .standard,
         settingsSaveDebounceNanoseconds: UInt64 = AppModel.defaultSettingsSaveDebounceNanoseconds,
         initialUpdateCheckDelayNanoseconds: UInt64 = AppModel.defaultInitialUpdateCheckDelayNanoseconds,
@@ -247,6 +259,8 @@ public final class AppModel {
         self.updateService = updateService
         self.updateInstaller = updateInstaller
         self.networkMonitor = networkMonitor
+        self.launchAtLoginService = launchAtLoginService
+        self.launchAtLoginStatus = launchAtLoginService.status()
         self.settingsSaveDebounceNanoseconds = settingsSaveDebounceNanoseconds
         self.initialUpdateCheckDelayNanoseconds = initialUpdateCheckDelayNanoseconds
         self.periodicUpdateCheckIntervalNanoseconds = periodicUpdateCheckIntervalNanoseconds
@@ -463,6 +477,43 @@ public final class AppModel {
 
     public func resetFontSize() {
         settings.fontSize = AppSettings.defaultFontSize
+    }
+
+    // MARK: - Style Presets & Launch at Login
+
+    public func applyStylePreset(_ preset: LyricsStylePreset) {
+        settings.apply(preset: preset)
+    }
+
+    public func restoreDefaultAppearance() {
+        settings.restoreDefaultAppearance()
+    }
+
+    public func refreshLaunchAtLoginStatus() {
+        let updated = launchAtLoginService.status()
+        launchAtLoginStatus = updated
+        if updated == .enabled {
+            lastLaunchAtLoginError = nil
+        }
+    }
+
+    public func setLaunchAtLogin(_ enabled: Bool) {
+        lastLaunchAtLoginError = nil
+        do {
+            launchAtLoginStatus = try launchAtLoginService.setEnabled(enabled)
+        } catch {
+            Self.logger.error(
+                "Failed to set Launch at Login to \(enabled, privacy: .public): \(error.localizedDescription, privacy: .public)"
+            )
+            lastLaunchAtLoginError = error.localizedDescription
+            launchAtLoginStatus = launchAtLoginService.status()
+        }
+    }
+
+    public func openLoginItemsSettings() {
+        if let url = URL(string: "x-apple.systempreferences:com.apple.LoginItems-Settings.extension") {
+            openURL(url)
+        }
     }
 
     // MARK: - Software Update
