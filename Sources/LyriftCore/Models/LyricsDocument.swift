@@ -19,13 +19,11 @@ public struct LyricLine: Identifiable, Codable, Equatable, Sendable {
 public enum LyricsProviderID: String, Codable, Equatable, Sendable, CaseIterable {
     case lrclib
     case netease
-    case local
 
     public var displayName: String {
         switch self {
         case .lrclib: return "LRCLIB"
         case .netease: return "网易云音乐"
-        case .local: return "本地歌词"
         }
     }
 }
