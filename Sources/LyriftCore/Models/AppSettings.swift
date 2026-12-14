@@ -157,6 +157,15 @@ public struct AppSettings: Codable, Equatable, Sendable {
     public static let minFontSize: Double = 14
     public static let maxFontSize: Double = 60
     public static let defaultFontSize: Double = 24
+    public static let backdropOpacityRange: ClosedRange<Double> = 0.2...0.95
+    public static let defaultBackdropOpacity: Double = 0.72
+    public static let overlayWidthRange: ClosedRange<Double> = 420...1400
+    public static let defaultOverlayWidth: Double = 780
+
+    private static func clamp(_ value: Double, to range: ClosedRange<Double>, fallback: Double) -> Double {
+        guard !value.isNaN else { return fallback }
+        return min(range.upperBound, max(range.lowerBound, value))
+    }
 
     public var isOverlayVisible: Bool
     public var isClickThroughLocked: Bool
@@ -207,9 +216,9 @@ public struct AppSettings: Codable, Equatable, Sendable {
         self.showTranslation = showTranslation
         self.fontFamily = fontFamily
         self.fontWeight = fontWeight
-        self.fontSize = min(Self.maxFontSize, max(Self.minFontSize, fontSize))
-        self.backdropOpacity = backdropOpacity
-        self.maxOverlayWidth = maxOverlayWidth
+        self.fontSize = Self.clamp(fontSize, to: Self.minFontSize...Self.maxFontSize, fallback: Self.defaultFontSize)
+        self.backdropOpacity = Self.clamp(backdropOpacity, to: Self.backdropOpacityRange, fallback: Self.defaultBackdropOpacity)
+        self.maxOverlayWidth = Self.clamp(maxOverlayWidth, to: Self.overlayWidthRange, fallback: Self.defaultOverlayWidth)
         self.primaryColor = primaryColor
         self.secondaryColor = secondaryColor
         self.providerPreference = providerPreference
@@ -254,9 +263,11 @@ public struct AppSettings: Codable, Equatable, Sendable {
         self.fontFamily = (try? c.decodeIfPresent(LyricsFontFamily.self, forKey: .fontFamily)) ?? defaults.fontFamily
         self.fontWeight = (try? c.decodeIfPresent(LyricsFontWeight.self, forKey: .fontWeight)) ?? defaults.fontWeight
         let rawFontSize = (try? c.decodeIfPresent(Double.self, forKey: .fontSize)) ?? defaults.fontSize
-        self.fontSize = min(Self.maxFontSize, max(Self.minFontSize, rawFontSize))
-        self.backdropOpacity = (try? c.decodeIfPresent(Double.self, forKey: .backdropOpacity)) ?? defaults.backdropOpacity
-        self.maxOverlayWidth = (try? c.decodeIfPresent(Double.self, forKey: .maxOverlayWidth)) ?? defaults.maxOverlayWidth
+        self.fontSize = Self.clamp(rawFontSize, to: Self.minFontSize...Self.maxFontSize, fallback: defaults.fontSize)
+        let rawBackdropOpacity = (try? c.decodeIfPresent(Double.self, forKey: .backdropOpacity)) ?? defaults.backdropOpacity
+        self.backdropOpacity = Self.clamp(rawBackdropOpacity, to: Self.backdropOpacityRange, fallback: defaults.backdropOpacity)
+        let rawMaxOverlayWidth = (try? c.decodeIfPresent(Double.self, forKey: .maxOverlayWidth)) ?? defaults.maxOverlayWidth
+        self.maxOverlayWidth = Self.clamp(rawMaxOverlayWidth, to: Self.overlayWidthRange, fallback: defaults.maxOverlayWidth)
 
         if let savedPrimary = try? c.decodeIfPresent(RGBAColor.self, forKey: .primaryColor) {
             self.primaryColor = savedPrimary

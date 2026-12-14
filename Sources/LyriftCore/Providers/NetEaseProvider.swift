@@ -7,40 +7,58 @@ public final class NetEaseProvider: LyricsProvider {
     private let userAgent = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Safari/605.1.15"
 
     public init(session: URLSession? = nil) {
-        if let session {
-            self.session = session
-        } else {
-            let config = URLSessionConfiguration.default
-            config.timeoutIntervalForRequest = 8
-            config.timeoutIntervalForResource = 12
-            self.session = URLSession(configuration: config)
-        }
+        self.session = session ?? LyricsURLSessionFactory.shared
     }
 
     public func fetchLyrics(for track: Track) async throws -> LyricsDocument? {
-        let query = "\(track.cleanedName.isEmpty ? track.name : track.cleanedName) \(track.primaryArtist)"
+        let title = (track.cleanedName.isEmpty ? track.name : track.cleanedName)
             .trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !query.isEmpty else { return nil }
+        let artist = (track.primaryArtist.isEmpty ? track.artist : track.primaryArtist)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let combinedQuery = "\(title) \(artist)".trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !combinedQuery.isEmpty else { return nil }
 
-        let songs = try await searchSongs(query: query)
-        let ranked = Self.rankSongs(songs, for: track)
+        let songs = try await searchSongs(query: combinedQuery)
+        var ranked = Self.rankSongs(songs, for: track)
+
+        // Fallback to title-only search when combined query yields no qualifying candidate
+        // (e.g. cross-script artist names like "Jay Chou" vs "周杰伦"), protected by LyricsMatcher's strict rules.
+        if ranked.isEmpty, !title.isEmpty, title.caseInsensitiveCompare(combinedQuery) != .orderedSame {
+            let titleOnlySongs = try await searchSongs(query: title)
+            ranked = Self.rankSongs(titleOnlySongs, for: track)
+        }
+
         guard !ranked.isEmpty else { return nil }
 
+        var instrumentalFallback: LyricsDocument?
         var plainFallback: LyricsDocument?
 
         // Inspect up to top 2 matching songs in case the first lacks synced lyrics.
         for song in ranked.prefix(2) {
-            guard let lyricResponse = try await fetchSongLyric(songID: song.id) else { continue }
-            guard let doc = Self.convertLyricResponse(lyricResponse, for: track) else { continue }
-            if doc.kind == .synced {
-                return doc
-            }
-            if plainFallback == nil {
-                plainFallback = doc
+            do {
+                guard let lyricResponse = try await fetchSongLyric(songID: song.id) else { continue }
+                guard let doc = Self.convertLyricResponse(lyricResponse, for: track) else { continue }
+                switch doc.kind {
+                case .synced:
+                    return doc
+                case .instrumental:
+                    if instrumentalFallback == nil {
+                        instrumentalFallback = doc
+                    }
+                case .plain:
+                    if plainFallback == nil {
+                        plainFallback = doc
+                    }
+                }
+            } catch {
+                if let fallback = instrumentalFallback ?? plainFallback {
+                    return fallback
+                }
+                throw error
             }
         }
 
-        return plainFallback
+        return instrumentalFallback ?? plainFallback
     }
 
     private func searchSongs(query: String) async throws -> [NetEaseSong] {
@@ -63,11 +81,17 @@ public final class NetEaseProvider: LyricsProvider {
         request.httpBody = form.percentEncodedQuery?.data(using: .utf8)
 
         let (data, response) = try await session.data(for: request)
-        guard let http = response as? HTTPURLResponse, http.statusCode == 200 else {
-            return []
+        guard let http = response as? HTTPURLResponse else {
+            throw LyricsProviderError.invalidResponse(provider: .netease)
+        }
+        guard http.statusCode == 200 else {
+            throw LyricsProviderError.httpError(provider: .netease, statusCode: http.statusCode)
         }
 
         let decoded = try JSONDecoder().decode(NetEaseSearchResponse.self, from: data)
+        if let code = decoded.code, code != 200 {
+            throw LyricsProviderError.apiError(provider: .netease, code: code, message: decoded.msg ?? decoded.message)
+        }
         return decoded.result?.songs ?? []
     }
 
@@ -76,8 +100,7 @@ public final class NetEaseProvider: LyricsProvider {
         components.queryItems = [
             URLQueryItem(name: "id", value: String(songID)),
             URLQueryItem(name: "lv", value: "1"),
-            URLQueryItem(name: "tv", value: "1"),
-            URLQueryItem(name: "kv", value: "1")
+            URLQueryItem(name: "tv", value: "1")
         ]
         guard let url = components.url else { return nil }
 
@@ -86,11 +109,18 @@ public final class NetEaseProvider: LyricsProvider {
         request.setValue("https://music.163.com/", forHTTPHeaderField: "Referer")
 
         let (data, response) = try await session.data(for: request)
-        guard let http = response as? HTTPURLResponse, http.statusCode == 200 else {
-            return nil
+        guard let http = response as? HTTPURLResponse else {
+            throw LyricsProviderError.invalidResponse(provider: .netease)
+        }
+        guard http.statusCode == 200 else {
+            throw LyricsProviderError.httpError(provider: .netease, statusCode: http.statusCode)
         }
 
-        return try JSONDecoder().decode(NetEaseLyricResponse.self, from: data)
+        let decoded = try JSONDecoder().decode(NetEaseLyricResponse.self, from: data)
+        if let code = decoded.code, code != 200 {
+            throw LyricsProviderError.apiError(provider: .netease, code: code, message: decoded.msg ?? decoded.message)
+        }
+        return decoded
     }
 
     public static func rankSongs(_ songs: [NetEaseSong], for track: Track) -> [NetEaseSong] {
@@ -130,6 +160,17 @@ public final class NetEaseProvider: LyricsProvider {
             return nil
         }
 
+        if LRCParser.isPureInstrumentalPlaceholder(rawLRC) {
+            return LyricsDocument(
+                trackID: track.id,
+                trackName: track.name,
+                artistName: track.artist,
+                provider: .netease,
+                kind: .instrumental,
+                lines: []
+            )
+        }
+
         let parsed = LRCParser.parse(primaryLRC: rawLRC, translationLRC: response.tlyric?.lyric)
         if !parsed.lines.isEmpty {
             return LyricsDocument(
@@ -142,6 +183,11 @@ public final class NetEaseProvider: LyricsProvider {
                 plainText: rawLRC,
                 lrcOffset: parsed.offset
             )
+        }
+
+        // If rawLRC contained timestamps that all resolved to stripped credit metadata, do not expose raw LRC as plain text.
+        if LRCParser.containsTimestamp(rawLRC) {
+            return nil
         }
 
         return LyricsDocument(
@@ -159,7 +205,22 @@ public final class NetEaseProvider: LyricsProvider {
 // MARK: - NetEase JSON DTOs
 
 public struct NetEaseSearchResponse: Decodable, Sendable {
+    public let code: Int?
+    public let msg: String?
+    public let message: String?
     public let result: NetEaseSearchResult?
+
+    public init(
+        code: Int? = nil,
+        msg: String? = nil,
+        message: String? = nil,
+        result: NetEaseSearchResult? = nil
+    ) {
+        self.code = code
+        self.msg = msg
+        self.message = message
+        self.result = result
+    }
 }
 
 public struct NetEaseSearchResult: Decodable, Sendable {
@@ -189,17 +250,26 @@ public struct NetEaseArtist: Decodable, Equatable, Sendable {
 }
 
 public struct NetEaseLyricResponse: Decodable, Sendable {
+    public let code: Int?
+    public let msg: String?
+    public let message: String?
     public let nolyric: Bool?
     public let uncollected: Bool?
     public let lrc: NetEaseLyricPayload?
     public let tlyric: NetEaseLyricPayload?
 
     public init(
+        code: Int? = nil,
+        msg: String? = nil,
+        message: String? = nil,
         nolyric: Bool? = nil,
         uncollected: Bool? = nil,
         lrc: NetEaseLyricPayload? = nil,
         tlyric: NetEaseLyricPayload? = nil
     ) {
+        self.code = code
+        self.msg = msg
+        self.message = message
         self.nolyric = nolyric
         self.uncollected = uncollected
         self.lrc = lrc

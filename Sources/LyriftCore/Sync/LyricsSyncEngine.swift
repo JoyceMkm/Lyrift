@@ -7,19 +7,24 @@ public struct SyncedLyricsFrame: Equatable, Sendable {
     /// Normalized progress `[0, 1]` through `currentLine` until `nextLine` (or track end).
     public let lineProgress: Double
     public let effectivePosition: TimeInterval
+    /// Exact playback position (`nextLineTime - document.lrcOffset - userOffset`) when the next lyric line begins,
+    /// enabling event-driven UI scheduling instead of high-frequency polling.
+    public let nextTransitionTime: TimeInterval?
 
     public init(
         currentIndex: Int?,
         currentLine: LyricLine?,
         nextLine: LyricLine?,
         lineProgress: Double,
-        effectivePosition: TimeInterval
+        effectivePosition: TimeInterval,
+        nextTransitionTime: TimeInterval? = nil
     ) {
         self.currentIndex = currentIndex
         self.currentLine = currentLine
         self.nextLine = nextLine
         self.lineProgress = min(1, max(0, lineProgress))
         self.effectivePosition = effectivePosition
+        self.nextTransitionTime = nextTransitionTime
     }
 
     public static let empty = SyncedLyricsFrame(
@@ -27,7 +32,8 @@ public struct SyncedLyricsFrame: Equatable, Sendable {
         currentLine: nil,
         nextLine: nil,
         lineProgress: 0,
-        effectivePosition: 0
+        effectivePosition: 0,
+        nextTransitionTime: nil
     )
 }
 
@@ -45,7 +51,8 @@ public enum LyricsSyncEngine {
         userOffset: TimeInterval = 0,
         trackDuration: TimeInterval = 0
     ) -> SyncedLyricsFrame {
-        let effectiveTime = max(0, playbackPosition + document.lrcOffset + userOffset)
+        // Do NOT clamp to >= 0 so negative offsets properly delay a `00:00.00` opening line.
+        let effectiveTime = playbackPosition + document.lrcOffset + userOffset
 
         guard document.kind == .synced, !document.lines.isEmpty else {
             return SyncedLyricsFrame(
@@ -53,7 +60,8 @@ public enum LyricsSyncEngine {
                 currentLine: nil,
                 nextLine: nil,
                 lineProgress: 0,
-                effectivePosition: effectiveTime
+                effectivePosition: effectiveTime,
+                nextTransitionTime: nil
             )
         }
 
@@ -61,12 +69,14 @@ public enum LyricsSyncEngine {
 
         // Before the first timestamped line (song intro).
         if effectiveTime < lines[0].time {
+            let nextTransition = lines[0].time - document.lrcOffset - userOffset
             return SyncedLyricsFrame(
                 currentIndex: nil,
                 currentLine: nil,
                 nextLine: nextNonEmptyLine(in: lines, startingAt: 0),
                 lineProgress: 0,
-                effectivePosition: effectiveTime
+                effectivePosition: effectiveTime,
+                nextTransitionTime: nextTransition
             )
         }
 
@@ -88,14 +98,20 @@ public enum LyricsSyncEngine {
         let current = lines[matchedIndex]
         let next = nextNonEmptyLine(in: lines, startingAt: matchedIndex + 1)
 
-        // Compute progress within the active line interval.
+        // Compute progress within the active line interval and exact playback time for the next transition.
         let lineEnd: TimeInterval
+        let nextTransition: TimeInterval?
         if matchedIndex + 1 < lines.count {
-            lineEnd = lines[matchedIndex + 1].time
-        } else if trackDuration > current.time {
-            lineEnd = trackDuration
+            let nextLineTime = lines[matchedIndex + 1].time
+            lineEnd = nextLineTime
+            nextTransition = nextLineTime - document.lrcOffset - userOffset
         } else {
-            lineEnd = current.time + 5.0
+            nextTransition = nil
+            if trackDuration > current.time {
+                lineEnd = trackDuration
+            } else {
+                lineEnd = current.time + 5.0
+            }
         }
 
         let span = max(0.05, lineEnd - current.time)
@@ -106,7 +122,8 @@ public enum LyricsSyncEngine {
             currentLine: current,
             nextLine: next,
             lineProgress: progress,
-            effectivePosition: effectiveTime
+            effectivePosition: effectiveTime,
+            nextTransitionTime: nextTransition
         )
     }
 

@@ -15,35 +15,52 @@ public final class LRCLIBProvider: LyricsProvider {
     public let id: LyricsProviderID = .lrclib
 
     private let session: URLSession
-    private let userAgent = "Lyrift/0.1.0 (macOS Floating Lyrics)"
+    public let userAgent: String
 
-    public init(session: URLSession? = nil) {
-        if let session {
-            self.session = session
-        } else {
-            let config = URLSessionConfiguration.default
-            config.timeoutIntervalForRequest = 8
-            config.timeoutIntervalForResource = 12
-            self.session = URLSession(configuration: config)
-        }
+    public static func makeUserAgent(bundle: Bundle = .main) -> String {
+        let rawVersion = bundle.infoDictionary?["CFBundleShortVersionString"] as? String
+        let version = rawVersion?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let resolvedVersion = (version?.isEmpty == false) ? version! : "0.1.0"
+        return "Lyrift/\(resolvedVersion) (macOS Floating Lyrics)"
+    }
+
+    public init(session: URLSession? = nil, bundle: Bundle = .main) {
+        self.session = session ?? LyricsURLSessionFactory.shared
+        self.userAgent = Self.makeUserAgent(bundle: bundle)
     }
 
     public func fetchLyrics(for track: Track) async throws -> LyricsDocument? {
+        var exactPlainFallback: LyricsDocument?
+
         // 1. Try exact endpoint `/api/get` first for fastest, highest-precision match.
         if let exact = try await fetchExact(for: track),
-           let doc = Self.convertRecord(exact, for: track),
-           doc.kind == .synced || doc.kind == .instrumental
+           let doc = Self.convertRecord(exact, for: track)
         {
-            return doc
+            if doc.kind == .synced || doc.kind == .instrumental {
+                return doc
+            }
+            // Retain exact plain lyric as fallback if `/api/search` finds no synced upgrade.
+            exactPlainFallback = doc
         }
 
-        // 2. Fallback to structured search `/api/search`.
-        let searchCandidates = try await fetchSearchCandidates(for: track)
-        if let best = Self.selectBestCandidate(searchCandidates, for: track) {
-            return Self.convertRecord(best, for: track)
+        // 2. Fallback to structured search `/api/search` to seek synced lyrics.
+        do {
+            let searchCandidates = try await fetchSearchCandidates(for: track)
+            if let best = Self.selectBestCandidate(searchCandidates, for: track),
+               let searchDoc = Self.convertRecord(best, for: track)
+            {
+                if searchDoc.kind == .synced || searchDoc.kind == .instrumental || exactPlainFallback == nil {
+                    return searchDoc
+                }
+            }
+        } catch {
+            if let exactPlainFallback {
+                return exactPlainFallback
+            }
+            throw error
         }
 
-        return nil
+        return exactPlainFallback
     }
 
     private func fetchExact(for track: Track) async throws -> LRCLIBRecord? {
@@ -65,7 +82,13 @@ public final class LRCLIBProvider: LyricsProvider {
         request.setValue(userAgent, forHTTPHeaderField: "User-Agent")
 
         let (data, response) = try await session.data(for: request)
-        guard let http = response as? HTTPURLResponse, http.statusCode == 200 else {
+        guard let http = response as? HTTPURLResponse else {
+            throw LyricsProviderError.invalidResponse(provider: .lrclib)
+        }
+        if http.statusCode == 429 || (500...599).contains(http.statusCode) {
+            throw LyricsProviderError.httpError(provider: .lrclib, statusCode: http.statusCode)
+        }
+        guard http.statusCode == 200 else {
             return nil
         }
         return try JSONDecoder().decode(LRCLIBRecord.self, from: data)
@@ -99,10 +122,16 @@ public final class LRCLIBProvider: LyricsProvider {
         request.setValue(userAgent, forHTTPHeaderField: "User-Agent")
 
         let (data, response) = try await session.data(for: request)
-        guard let http = response as? HTTPURLResponse, http.statusCode == 200 else {
+        guard let http = response as? HTTPURLResponse else {
+            throw LyricsProviderError.invalidResponse(provider: .lrclib)
+        }
+        if http.statusCode == 429 || (500...599).contains(http.statusCode) {
+            throw LyricsProviderError.httpError(provider: .lrclib, statusCode: http.statusCode)
+        }
+        guard http.statusCode == 200 else {
             return []
         }
-        return (try? JSONDecoder().decode([LRCLIBRecord].self, from: data)) ?? []
+        return try JSONDecoder().decode([LRCLIBRecord].self, from: data)
     }
 
     public static func selectBestCandidate(_ candidates: [LRCLIBRecord], for track: Track) -> LRCLIBRecord? {

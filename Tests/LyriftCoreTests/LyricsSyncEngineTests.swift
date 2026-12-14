@@ -20,15 +20,46 @@ final class LyricsSyncEngineTests: XCTestCase {
         )
     }
 
-    func testIntroBeforeFirstLine() {
-        let doc = makeDocument()
-        let frame = LyricsSyncEngine.resolve(document: doc, at: 5.0)
+    func testIntroBeforeFirstLineAndNextTransitionTime() {
+        let doc = makeDocument(lrcOffset: 0.5)
+        let frame = LyricsSyncEngine.resolve(document: doc, at: 5.0, userOffset: -1.0)
         XCTAssertNil(frame.currentIndex)
         XCTAssertNil(frame.currentLine)
         XCTAssertEqual(frame.nextLine?.text, "Line one")
+        // Transition to lines[0] (10.0) occurs at playback = 10.0 - 0.5 - (-1.0) = 10.5
+        XCTAssertEqual(frame.nextTransitionTime ?? -1, 10.5, accuracy: 0.001)
     }
 
-    func testMidTrackResolutionAndProgress() {
+    func testNegativeUserOffsetDelaysZeroTimestampOpeningLine() {
+        let doc = LyricsDocument(
+            trackID: "spotify:track:zero",
+            trackName: "Zero Start",
+            artistName: "Artist",
+            provider: .lrclib,
+            kind: .synced,
+            lines: [
+                LyricLine(time: 0.0, text: "Immediate opening line"),
+                LyricLine(time: 8.0, text: "Second line")
+            ]
+        )
+
+        // At playback 0.5s with userOffset -2.0s, effectiveTime is -1.5s (< 0.0s),
+        // so opening line must NOT show yet and nextTransitionTime must be 2.0s.
+        let beforeOpening = LyricsSyncEngine.resolve(document: doc, at: 0.5, userOffset: -2.0)
+        XCTAssertNil(beforeOpening.currentIndex)
+        XCTAssertNil(beforeOpening.currentLine)
+        XCTAssertEqual(beforeOpening.nextLine?.text, "Immediate opening line")
+        XCTAssertEqual(beforeOpening.effectivePosition, -1.5, accuracy: 0.001)
+        XCTAssertEqual(beforeOpening.nextTransitionTime ?? -1, 2.0, accuracy: 0.001)
+
+        // At playback 2.0s with userOffset -2.0s, effectiveTime reaches 0.0s -> opening line activates.
+        let atOpening = LyricsSyncEngine.resolve(document: doc, at: 2.0, userOffset: -2.0)
+        XCTAssertEqual(atOpening.currentIndex, 0)
+        XCTAssertEqual(atOpening.currentLine?.text, "Immediate opening line")
+        XCTAssertEqual(atOpening.nextTransitionTime ?? -1, 10.0, accuracy: 0.001)
+    }
+
+    func testMidTrackResolutionProgressAndNextTransitionTime() {
         let doc = makeDocument()
         let frame = LyricsSyncEngine.resolve(document: doc, at: 25.0)
         XCTAssertEqual(frame.currentIndex, 1)
@@ -37,14 +68,40 @@ final class LyricsSyncEngineTests: XCTestCase {
         // Skips empty interlude line at 30.0 when computing next displayable line.
         XCTAssertEqual(frame.nextLine?.text, "Line four")
         XCTAssertEqual(frame.lineProgress, 0.5, accuracy: 0.001)
+        // Next transition occurs at lines[2].time (30.0), even though it's an empty interlude line.
+        XCTAssertEqual(frame.nextTransitionTime ?? -1, 30.0, accuracy: 0.001)
+
+        // On final line, there is no further transition.
+        let finalFrame = LyricsSyncEngine.resolve(document: doc, at: 42.0, trackDuration: 50.0)
+        XCTAssertEqual(finalFrame.currentIndex, 3)
+        XCTAssertEqual(finalFrame.currentLine?.text, "Line four")
+        XCTAssertNil(finalFrame.nextLine)
+        XCTAssertNil(finalFrame.nextTransitionTime)
     }
 
-    func testAppliesLrcAndUserOffset() {
+    func testAppliesLrcAndUserOffsetAndComputesAdjustedTransition() {
         let doc = makeDocument(lrcOffset: 0.5)
         // Playback at 19.0 + lrcOffset 0.5 + userOffset 0.6 = 20.1 -> matches Line two (20.0)
         let frame = LyricsSyncEngine.resolve(document: doc, at: 19.0, userOffset: 0.6)
         XCTAssertEqual(frame.currentIndex, 1)
         XCTAssertEqual(frame.currentLine?.text, "Line two")
+        // Next line is at 30.0 -> playback transition = 30.0 - 0.5 - 0.6 = 28.9
+        XCTAssertEqual(frame.nextTransitionTime ?? -1, 28.9, accuracy: 0.001)
+    }
+
+    func testNonSyncedDocumentHasNilNextTransitionTime() {
+        let plain = LyricsDocument(
+            trackID: "t",
+            trackName: "Plain",
+            artistName: "Artist",
+            provider: .lrclib,
+            kind: .plain,
+            lines: [],
+            plainText: "Just plain text"
+        )
+        let frame = LyricsSyncEngine.resolve(document: plain, at: 10.0)
+        XCTAssertNil(frame.currentIndex)
+        XCTAssertNil(frame.nextTransitionTime)
     }
 
     func testDriftResyncThreshold() {
