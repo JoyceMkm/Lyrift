@@ -22,7 +22,7 @@ public struct PlaybackSnapshot: Equatable, Sendable {
     ) {
         self.status = status
         self.track = track
-        self.position = max(0, position)
+        self.position = position.isFinite ? max(0, position) : 0
         self.capturedAt = capturedAt
         self.isSpotifyRunning = isSpotifyRunning
     }
