@@ -279,15 +279,16 @@ final class FloatingLyricsPanelController {
     // MARK: - Sizing & Clamping
 
     static func panelSize(for settings: AppSettings, isInteractive: Bool) -> NSSize {
-        let width = CGFloat(settings.maxOverlayWidth) + 32
+        let horizontalPadding = FloatingLyricsView.panelHorizontalPadding * 2
+        let width = CGFloat(settings.maxOverlayWidth) + horizontalPadding
         let fontSize = CGFloat(settings.fontSize)
         let primaryHeight = fontSize * 2.35
         let hasSecondary = settings.displayMode == .dualLine || settings.showTranslation
-        let secondaryHeight: CGFloat = hasSecondary ? (max(12, fontSize * 0.62) * 1.45 + 4) : 0
-        let pillPadding: CGFloat = settings.backdropStyle == .frostedPill ? 22 : 14
-        let outerPadding: CGFloat = 16
-        let controlBarAllowance: CGFloat = isInteractive ? 40 : 0
-        let minHeight: CGFloat = isInteractive ? 116 : 78
+        let secondaryHeight: CGFloat = hasSecondary ? (max(12, fontSize * 0.62) * 1.45 + 5) : 0
+        let pillPadding: CGFloat = settings.backdropStyle == .frostedPill ? 24 : 20
+        let outerPadding = FloatingLyricsView.panelTopPadding + FloatingLyricsView.panelBottomPadding
+        let controlBarAllowance: CGFloat = isInteractive ? FloatingLyricsView.controlBarAllowance : 0
+        let minHeight: CGFloat = isInteractive ? 136 : 94
         let height = ceil(max(minHeight, primaryHeight + secondaryHeight + pillPadding + outerPadding + controlBarAllowance))
         return NSSize(width: width, height: height)
     }
@@ -328,7 +329,7 @@ final class FloatingLyricsPanelController {
         guard let screen = NSScreen.main ?? NSScreen.screens.first else { return }
         let visible = screen.visibleFrame
         anchorCenterX = visible.midX
-        anchorBottomY = visible.minY + 24
+        anchorBottomY = visible.minY + 12
         applyAnchoredFrame(
             size: Self.panelSize(for: model.settings, isInteractive: model.isInteractiveMode),
             display: true
@@ -422,13 +423,16 @@ final class FloatingLyricsPanelController {
                 height: localRect.height
             )
         }
-        // Fallback: tight lower pill portion of the panel frame.
-        let controlReserve: CGFloat = model.isInteractiveMode ? 36 : 0
+        // Fallback: tight lower pill portion of the panel frame (matches FloatingLyricsView outer shadow padding).
+        let horizontalInset = FloatingLyricsView.panelHorizontalPadding
+        let bottomInset = FloatingLyricsView.panelBottomPadding
+        let topInset = FloatingLyricsView.panelTopPadding
+        let controlReserve: CGFloat = model.isInteractiveMode ? FloatingLyricsView.controlBarAllowance : 0
         return NSRect(
-            x: panelFrame.minX + 12,
-            y: panelFrame.minY + 8,
-            width: max(40, panelFrame.width - 24),
-            height: max(40, panelFrame.height - controlReserve - 8)
+            x: panelFrame.minX + horizontalInset,
+            y: panelFrame.minY + bottomInset,
+            width: max(40, panelFrame.width - horizontalInset * 2),
+            height: max(40, panelFrame.height - controlReserve - bottomInset - topInset)
         )
     }
 

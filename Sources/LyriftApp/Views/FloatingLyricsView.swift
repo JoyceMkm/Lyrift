@@ -2,29 +2,6 @@ import AppKit
 import LyriftCore
 import SwiftUI
 
-struct VisualEffectBackground: NSViewRepresentable {
-    let material: NSVisualEffectView.Material
-    let blendingMode: NSVisualEffectView.BlendingMode
-
-    final class DraggableVisualEffectView: NSVisualEffectView {
-        override var mouseDownCanMoveWindow: Bool { true }
-    }
-
-    func makeNSView(context: Context) -> NSVisualEffectView {
-        let view = DraggableVisualEffectView()
-        view.material = material
-        view.blendingMode = blendingMode
-        view.state = .active
-        view.isEmphasized = true
-        return view
-    }
-
-    func updateNSView(_ nsView: NSVisualEffectView, context: Context) {
-        nsView.material = material
-        nsView.blendingMode = blendingMode
-    }
-}
-
 /// Transparent AppKit overlay placed over the lyrics surface in interactive mode so users can
 /// drag directly from any lyric text character with first-click support and hand cursor feedback.
 struct WindowDragOverlay: NSViewRepresentable {
@@ -133,82 +110,72 @@ extension Color {
 }
 
 extension View {
-    @ViewBuilder
     func lyricsTextEffect(_ effect: TextEffectStyle, isSecondary: Bool = false) -> some View {
-        switch effect {
-        case .none:
-            self
-        case .softShadow:
-            self.shadow(
-                color: .black.opacity(isSecondary ? 0.18 : 0.24),
-                radius: isSecondary ? 1.0 : 1.5,
-                x: 0,
-                y: 1
-            )
-        case .crispOutline:
-            let stroke = Color.black.opacity(isSecondary ? 0.48 : 0.62)
-            let d: CGFloat = isSecondary ? 0.6 : 0.8
-            self
-                .shadow(color: stroke, radius: 0.3, x: d, y: 0)
-                .shadow(color: stroke, radius: 0.3, x: -d, y: 0)
-                .shadow(color: stroke, radius: 0.3, x: 0, y: d)
-                .shadow(color: stroke, radius: 0.3, x: 0, y: -d)
-        }
+        lyriftTextEffect(effect, isSecondary: isSecondary)
     }
 }
 
-private struct FloatingBarButton: View {
-    let label: String?
-    let systemImage: String?
-    let helpText: String
-    let action: () -> Void
+/// Casts an outer-only floating elevation shadow behind a translucent `.behindWindow` glass surface
+/// without darkening its interior or wrapping `NSVisualEffectView` in a `.compositingGroup()`.
+private struct FloatingSurfaceShadow<S: Shape>: View {
+    let shape: S
+    let color: Color
+    let radius: CGFloat
+    let y: CGFloat
 
-    @State private var isHovered = false
-
-    init(_ label: String, help: String = "", action: @escaping () -> Void) {
-        self.label = label
-        self.systemImage = nil
-        self.helpText = help
-        self.action = action
-    }
-
-    init(systemImage: String, help: String = "", action: @escaping () -> Void) {
-        self.label = nil
-        self.systemImage = systemImage
-        self.helpText = help
-        self.action = action
+    private var bleed: CGFloat {
+        ceil(radius * 2.2 + abs(y) + 4)
     }
 
     var body: some View {
-        Button(action: action) {
-            Group {
-                if let systemImage {
-                    Image(systemName: systemImage)
-                        .font(.system(size: 11, weight: .semibold))
-                } else if let label {
-                    Text(label)
-                        .font(.system(size: 11, weight: .medium, design: .rounded))
-                }
-            }
-            .foregroundStyle(.white.opacity(isHovered ? 1.0 : 0.88))
-            .padding(.horizontal, 6)
-            .padding(.vertical, 3)
-            .background(
-                Capsule(style: .continuous)
-                    .fill(Color.white.opacity(isHovered ? 0.16 : 0.0))
-            )
+        ZStack {
+            shape
+                .fill(Color.black)
+                .shadow(color: color, radius: radius, x: 0, y: y)
+
+            shape
+                .fill(Color.black)
+                .blendMode(.destinationOut)
         }
-        .buttonStyle(.plain)
-        .help(helpText)
-        .onHover { isHovered = $0 }
+        .padding(bleed)
+        .compositingGroup()
+        .padding(-bleed)
+        .allowsHitTesting(false)
+        .accessibilityHidden(true)
+    }
+}
+
+/// Apple-style depth glide modifier for cinema-grade lyric line transitions.
+private struct LyricDepthGlideModifier: ViewModifier {
+    let opacity: Double
+    let offsetY: CGFloat
+    let scale: CGFloat
+    let blurRadius: CGFloat
+
+    func body(content: Content) -> some View {
+        content
+            .scaleEffect(scale)
+            .offset(y: offsetY)
+            .blur(radius: blurRadius)
+            .opacity(opacity)
     }
 }
 
 struct FloatingLyricsView: View {
     private static let panelCoordinateSpace = "lyriftPanelSpace"
+    private static let pillCornerRadius: CGFloat = 18
+
+    /// Outer padding shared with `FloatingLyricsPanelController` so soft elevation drop shadows
+    /// (`radius: 14, y: 5` on the pill and `radius: 10, y: 4` on the control capsule) never clip.
+    static let panelHorizontalPadding: CGFloat = 24
+    static let panelTopPadding: CGFloat = 12
+    static let panelBottomPadding: CGFloat = 22
+    static let controlBarAllowance: CGFloat = 42
 
     let model: AppModel
     var onPillFrameChange: ((CGRect) -> Void)?
+
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     init(model: AppModel, onPillFrameChange: ((CGRect) -> Void)? = nil) {
         self.model = model
@@ -226,6 +193,18 @@ struct FloatingLyricsView: View {
     private var isLyricsFailed: Bool {
         if case .failed = model.lyricsState { return true }
         return false
+    }
+
+    private var isPausedDimmed: Bool {
+        model.snapshot.status == .paused && !model.isInteractiveMode && !model.isSettingsWindowOpen
+    }
+
+    private var primaryTracking: CGFloat {
+        model.settings.fontFamily == .monospaced ? 0 : 0.15
+    }
+
+    private var secondaryTracking: CGFloat {
+        model.settings.fontFamily == .monospaced ? 0 : 0.1
     }
 
     private var primaryText: String {
@@ -263,7 +242,7 @@ struct FloatingLyricsView: View {
 
     private var secondaryText: String? {
         if model.snapshot.track == nil {
-            return model.isInteractiveMode ? L10n.Overlay.dragHint : nil
+            return model.isInteractiveMode ? L10n.Overlay.dragToMoveHint : nil
         }
 
         if case .failed = model.lyricsState {
@@ -329,64 +308,111 @@ struct FloatingLyricsView: View {
         "secondary-\(lineIndexToken)-\(secondaryText ?? "")"
     }
 
+    private var primaryLineTransition: AnyTransition {
+        if reduceMotion {
+            return .opacity
+        }
+        return .asymmetric(
+            insertion: .modifier(
+                active: LyricDepthGlideModifier(opacity: 0, offsetY: 6, scale: 0.98, blurRadius: 1.5),
+                identity: LyricDepthGlideModifier(opacity: 1, offsetY: 0, scale: 1.0, blurRadius: 0)
+            ),
+            removal: .modifier(
+                active: LyricDepthGlideModifier(opacity: 0, offsetY: -5, scale: 0.985, blurRadius: 1.2),
+                identity: LyricDepthGlideModifier(opacity: 1, offsetY: 0, scale: 1.0, blurRadius: 0)
+            )
+        )
+    }
+
+    private var secondaryLineTransition: AnyTransition {
+        if reduceMotion {
+            return .opacity
+        }
+        return .asymmetric(
+            insertion: .modifier(
+                active: LyricDepthGlideModifier(opacity: 0, offsetY: 3, scale: 0.99, blurRadius: 0.6),
+                identity: LyricDepthGlideModifier(opacity: 1, offsetY: 0, scale: 1.0, blurRadius: 0)
+            ),
+            removal: .opacity
+        )
+    }
+
+    private var controlBarTransition: AnyTransition {
+        if reduceMotion {
+            return .opacity
+        }
+        return .opacity
+            .combined(with: .scale(scale: 0.96, anchor: .bottom))
+            .combined(with: .offset(y: 4))
+    }
+
     var body: some View {
-        VStack(spacing: 7) {
+        VStack(spacing: 8) {
             if model.isInteractiveMode {
                 interactiveControlBar
-                    .transition(.opacity.combined(with: .move(edge: .top)))
+                    .transition(controlBarTransition)
             }
 
-            lyricsContent
-                .padding(.horizontal, model.settings.backdropStyle == .frostedPill ? 24 : 16)
-                .padding(.vertical, model.settings.backdropStyle == .frostedPill ? 11 : 7)
-                .frame(maxWidth: CGFloat(model.settings.maxOverlayWidth))
-                .background {
-                    backdropLayer
-                }
-                .background {
-                    GeometryReader { proxy in
-                        let frame = proxy.frame(in: .named(Self.panelCoordinateSpace)).integral
-                        Color.clear
-                            .onAppear { onPillFrameChange?(frame) }
-                            .onChange(of: frame) { _, newValue in
-                                onPillFrameChange?(newValue)
-                            }
-                    }
-                }
-                .overlay {
-                    if model.isInteractiveMode {
-                        ZStack {
-                            RoundedRectangle(cornerRadius: 16, style: .continuous)
-                                .strokeBorder(Color.white.opacity(0.42), style: StrokeStyle(lineWidth: 1.2, dash: [4, 3]))
-                            WindowDragOverlay {
-                                model.openSettingsWindow()
-                            }
-                        }
-                    } else if model.settings.backdropStyle == .frostedPill {
-                        RoundedRectangle(cornerRadius: 16, style: .continuous)
-                            .strokeBorder(
-                                LinearGradient(
-                                    colors: [Color.white.opacity(0.22), Color.white.opacity(0.06)],
-                                    startPoint: .top,
-                                    endPoint: .bottom
-                                ),
-                                lineWidth: 0.75
-                            )
-                    }
-                }
-                .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+            lyricsPill
         }
         // Always fill the fixed NSPanel symmetrically so font/width/line changes stay dead-centered.
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
-        .padding(.horizontal, 12)
-        .padding(.bottom, 8)
+        .padding(.horizontal, Self.panelHorizontalPadding)
+        .padding(.top, Self.panelTopPadding)
+        .padding(.bottom, Self.panelBottomPadding)
         .coordinateSpace(name: Self.panelCoordinateSpace)
-        .animation(.easeInOut(duration: 0.16), value: model.isInteractiveMode)
+        .animation(reduceMotion ? LyriftMotion.micro : LyriftMotion.snappy, value: model.isInteractiveMode)
+    }
+
+    private var lyricsPill: some View {
+        let pillShape = RoundedRectangle(cornerRadius: Self.pillCornerRadius, style: .continuous)
+        let isFrosted = model.settings.backdropStyle == .frostedPill
+
+        return lyricsContent
+            .padding(.horizontal, isFrosted ? 24 : 18)
+            .padding(.top, isFrosted ? 13 : 11)
+            .padding(.bottom, isFrosted ? 11 : 9)
+            .frame(maxWidth: CGFloat(model.settings.maxOverlayWidth))
+            .background {
+                backdropLayer
+            }
+            .background {
+                GeometryReader { proxy in
+                    let frame = proxy.frame(in: .named(Self.panelCoordinateSpace)).integral
+                    Color.clear
+                        .onAppear { onPillFrameChange?(frame) }
+                        .onChange(of: frame) { _, newValue in
+                            onPillFrameChange?(newValue)
+                        }
+                }
+            }
+            .overlay(alignment: .top) {
+                if model.isInteractiveMode {
+                    Capsule(style: .continuous)
+                        .fill(Color.white.opacity(0.42))
+                        .frame(width: 28, height: 3.5)
+                        .padding(.top, 4.5)
+                        .allowsHitTesting(false)
+                        .accessibilityHidden(true)
+                        .transition(.opacity)
+                }
+            }
+            .overlay {
+                if model.isInteractiveMode {
+                    WindowDragOverlay {
+                        model.openSettingsWindow()
+                    }
+                    .clipShape(pillShape)
+                    .transaction { $0.animation = nil }
+                }
+            }
     }
 
     @ViewBuilder
     private var lyricsContent: some View {
-        VStack(spacing: 4) {
+        let lyricAnimation = reduceMotion ? LyriftMotion.micro : LyriftMotion.gentle
+
+        VStack(spacing: 5) {
             Text(primaryText)
                 .id(primaryTransitionID)
                 .font(.lyriftFont(
@@ -394,15 +420,14 @@ struct FloatingLyricsView: View {
                     size: CGFloat(model.settings.fontSize),
                     weight: model.settings.fontWeight
                 ))
+                .tracking(primaryTracking)
+                .lineSpacing(2)
                 .foregroundStyle(primaryColor)
                 .multilineTextAlignment(.center)
                 .lineLimit(2)
                 .minimumScaleFactor(0.75)
-                .lyricsTextEffect(model.settings.textEffect, isSecondary: false)
-                .transition(.asymmetric(
-                    insertion: .opacity.combined(with: .offset(y: 5)),
-                    removal: .opacity.combined(with: .offset(y: -5))
-                ))
+                .lyriftTextEffect(model.settings.textEffect, isSecondary: false)
+                .transition(primaryLineTransition)
 
             if let secondary = secondaryText, !secondary.isEmpty {
                 Text(secondary)
@@ -412,33 +437,76 @@ struct FloatingLyricsView: View {
                         size: CGFloat(max(12, model.settings.fontSize * 0.62)),
                         weight: .medium
                     ))
+                    .tracking(secondaryTracking)
                     .foregroundStyle(isLyricsFailed ? Color.orange.opacity(0.92) : secondaryColor)
                     .multilineTextAlignment(.center)
                     .lineLimit(1)
                     .truncationMode(.tail)
-                    .lyricsTextEffect(model.settings.textEffect, isSecondary: true)
-                    .transition(.opacity)
+                    .lyriftTextEffect(model.settings.textEffect, isSecondary: true)
+                    .transition(secondaryLineTransition)
             }
         }
-        // Scope lyric-line animations strictly to the text container so VisualEffectBackground
+        // Scope lyric-line animations strictly to the text container so glass materials
         // and WindowDragOverlay are never needlessly animated on line transitions.
-        .animation(.spring(response: 0.28, dampingFraction: 0.88), value: primaryTransitionID)
-        .animation(.spring(response: 0.28, dampingFraction: 0.88), value: secondaryTransitionID)
-        .opacity(model.snapshot.status == .paused && !model.isInteractiveMode && !model.isSettingsWindowOpen ? 0.65 : 1.0)
+        .animation(lyricAnimation, value: primaryTransitionID)
+        .animation(lyricAnimation, value: secondaryTransitionID)
+        .opacity(isPausedDimmed ? 0.64 : 1.0)
+        .scaleEffect(isPausedDimmed && !reduceMotion ? 0.992 : 1.0)
+        .animation(lyricAnimation, value: isPausedDimmed)
     }
 
     @ViewBuilder
     private var backdropLayer: some View {
+        let pillShape = RoundedRectangle(cornerRadius: Self.pillCornerRadius, style: .continuous)
+
         switch model.settings.backdropStyle {
         case .frostedPill:
             ZStack {
-                VisualEffectBackground(material: .hudWindow, blendingMode: .behindWindow)
-                    .opacity(model.settings.backdropOpacity)
-                Color.black.opacity(model.settings.backdropOpacity * 0.40)
+                FloatingSurfaceShadow(
+                    shape: pillShape,
+                    color: Color.black.opacity(0.28),
+                    radius: 14,
+                    y: 5
+                )
+
+                LyriftGlassPillSurface(
+                    opacity: model.settings.backdropOpacity,
+                    cornerRadius: Self.pillCornerRadius,
+                    isInteractive: model.isInteractiveMode,
+                    blendingMode: .behindWindow,
+                    material: .hudWindow,
+                    allowsWindowDrag: model.isInteractiveMode
+                )
             }
         case .shadowTextOnly:
             if model.isInteractiveMode {
-                Color.black.opacity(0.28)
+                ZStack {
+                    LyriftVisualEffectView(
+                        material: .hudWindow,
+                        blendingMode: .behindWindow,
+                        state: .active,
+                        isEmphasized: true,
+                        allowsWindowDrag: true
+                    )
+                    .opacity(0.36)
+
+                    Color.black.opacity(0.14)
+                }
+                .clipShape(pillShape)
+                .overlay {
+                    pillShape.strokeBorder(
+                        LinearGradient(
+                            colors: [
+                                Color.white.opacity(0.46),
+                                Color.accentColor.opacity(0.54)
+                            ],
+                            startPoint: .topLeading,
+                            endPoint: .bottomTrailing
+                        ),
+                        lineWidth: 1.0
+                    )
+                }
+                .transition(.opacity)
             } else {
                 Color.clear
             }
@@ -446,78 +514,207 @@ struct FloatingLyricsView: View {
     }
 
     private var interactiveControlBar: some View {
-        HStack(spacing: 4) {
-            FloatingBarButton(systemImage: "backward.fill", help: L10n.Overlay.previousTrackHelp) {
-                model.previousTrack()
-            }
-            FloatingBarButton(
-                systemImage: model.snapshot.status == .playing ? "pause.fill" : "play.fill",
-                help: model.snapshot.status == .playing ? L10n.Overlay.pauseHelp : L10n.Overlay.playHelp
-            ) {
-                model.playPause()
-            }
-            FloatingBarButton(systemImage: "forward.fill", help: L10n.Overlay.nextTrackHelp) {
-                model.nextTrack()
+        let isPlaying = model.snapshot.status == .playing
+        let isUnlocked = !model.settings.isClickThroughLocked
+        let canAdjustOffset = model.snapshot.track?.isMusicTrack == true
+
+        return HStack(spacing: 6) {
+            // Playback cluster
+            HStack(spacing: 2) {
+                Button {
+                    model.previousTrack()
+                } label: {
+                    Image(systemName: "backward.fill")
+                        .font(.system(size: 10.5, weight: .semibold))
+                        .foregroundStyle(.white.opacity(0.90))
+                        .frame(width: 24, height: 24)
+                }
+                .buttonStyle(.lyriftTactile(shape: .circle, tone: .lightOnDark, pressedScale: 0.94))
+                .help(L10n.Overlay.previousTrackHelp)
+                .accessibilityLabel(L10n.Overlay.previousTrackHelp)
+
+                Button {
+                    model.playPause()
+                } label: {
+                    Image(systemName: isPlaying ? "pause.fill" : "play.fill")
+                        .font(.system(size: 11.5, weight: .semibold))
+                        .foregroundStyle(.white)
+                        .offset(x: isPlaying ? 0 : 0.75)
+                        .frame(width: 26, height: 26)
+                        .background(
+                            Circle()
+                                .fill(Color.white.opacity(0.16))
+                                .overlay(
+                                    Circle()
+                                        .strokeBorder(Color.white.opacity(0.22), lineWidth: 0.5)
+                                )
+                        )
+                }
+                .buttonStyle(.lyriftTactile(shape: .circle, tone: .lightOnDark, pressedScale: 0.94))
+                .help(isPlaying ? L10n.Overlay.pauseHelp : L10n.Overlay.playHelp)
+                .accessibilityLabel(isPlaying ? L10n.Overlay.pauseHelp : L10n.Overlay.playHelp)
+
+                Button {
+                    model.nextTrack()
+                } label: {
+                    Image(systemName: "forward.fill")
+                        .font(.system(size: 10.5, weight: .semibold))
+                        .foregroundStyle(.white.opacity(0.90))
+                        .frame(width: 24, height: 24)
+                }
+                .buttonStyle(.lyriftTactile(shape: .circle, tone: .lightOnDark, pressedScale: 0.94))
+                .help(L10n.Overlay.nextTrackHelp)
+                .accessibilityLabel(L10n.Overlay.nextTrackHelp)
             }
 
             if isLyricsFailed {
                 barDivider
-                FloatingBarButton(systemImage: "arrow.clockwise", help: L10n.Overlay.retryLyricsHelp) {
+
+                Button {
                     model.reloadCurrentLyrics()
+                } label: {
+                    Image(systemName: "arrow.clockwise")
+                        .font(.system(size: 10.5, weight: .semibold))
+                        .foregroundStyle(Color.orange.opacity(0.95))
+                        .frame(width: 24, height: 24)
                 }
+                .buttonStyle(.lyriftTactile(shape: .circle, tone: .lightOnDark, pressedScale: 0.94))
+                .help(L10n.Overlay.retryLyricsHelp)
+                .accessibilityLabel(L10n.Overlay.retryLyricsHelp)
             }
 
             barDivider
 
-            FloatingBarButton("A-", help: L10n.Overlay.decreaseFontSizeHelp) { model.decreaseFontSize() }
-            Text("\(Int(model.settings.fontSize))")
-                .font(.system(size: 10.5, weight: .medium, design: .monospaced))
-                .foregroundStyle(.white.opacity(0.68))
-                .frame(minWidth: 18)
-            FloatingBarButton("A+", help: L10n.Overlay.increaseFontSizeHelp) { model.increaseFontSize() }
+            // Font size stepper pill (center click resets to default)
+            LyriftStepperPill(
+                valueText: "\(Int(model.settings.fontSize))",
+                tone: .lightOnDark,
+                minValueWidth: 26,
+                decrementHelp: L10n.Overlay.decreaseFontSizeHelp,
+                resetHelp: L10n.MenuBar.resetFontSizeHelp,
+                incrementHelp: L10n.Overlay.increaseFontSizeHelp,
+                isDecrementDisabled: model.settings.fontSize <= AppSettings.minFontSize,
+                isIncrementDisabled: model.settings.fontSize >= AppSettings.maxFontSize,
+                onDecrement: { model.decreaseFontSize() },
+                onReset: { model.resetFontSize() },
+                onIncrement: { model.increaseFontSize() }
+            )
 
+            // Sync offset stepper pill (hidden for podcasts / ads)
             if model.lyricsState != .notApplicable {
                 barDivider
 
-                FloatingBarButton("-0.5s", help: L10n.Overlay.delayLyricsHelp) { model.adjustOffset(by: -0.5) }
-                FloatingBarButton(formattedOffset(model.userOffset), help: L10n.Overlay.resetOffsetHelp) {
-                    model.resetOffset()
-                }
-                FloatingBarButton("+0.5s", help: L10n.Overlay.advanceLyricsHelp) { model.adjustOffset(by: 0.5) }
+                LyriftStepperPill(
+                    valueText: formattedOffset(model.userOffset),
+                    tone: .lightOnDark,
+                    minValueWidth: 36,
+                    decrementHelp: L10n.Overlay.delayLyricsHelp,
+                    resetHelp: L10n.Overlay.resetOffsetHelp,
+                    incrementHelp: L10n.Overlay.advanceLyricsHelp,
+                    isDecrementDisabled: !canAdjustOffset || model.userOffset <= -15,
+                    isIncrementDisabled: !canAdjustOffset || model.userOffset >= 15,
+                    onDecrement: { model.adjustOffset(by: -0.5) },
+                    onReset: { model.resetOffset() },
+                    onIncrement: { model.adjustOffset(by: 0.5) }
+                )
             }
 
             barDivider
 
-            FloatingBarButton(systemImage: "slider.horizontal.3", help: L10n.Overlay.openSettingsHelp) {
-                model.openSettingsWindow()
-            }
-            FloatingBarButton(
-                systemImage: model.settings.isClickThroughLocked ? "lock.fill" : "lock.open.fill",
-                help: model.settings.isClickThroughLocked
-                    ? L10n.Overlay.releaseOptionToRelockHelp
-                    : L10n.Overlay.lockClickThroughHelp
-            ) {
-                model.settings.isClickThroughLocked.toggle()
+            // Utility cluster
+            HStack(spacing: 3) {
+                Button {
+                    model.openSettingsWindow()
+                } label: {
+                    Image(systemName: "gearshape.fill")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(.white.opacity(0.88))
+                        .frame(width: 24, height: 24)
+                }
+                .buttonStyle(.lyriftTactile(shape: .circle, tone: .lightOnDark, pressedScale: 0.94))
+                .help(L10n.Overlay.openSettingsHelp)
+                .accessibilityLabel(L10n.Overlay.openSettingsHelp)
+
+                Button {
+                    model.settings.isClickThroughLocked.toggle()
+                } label: {
+                    Image(systemName: isUnlocked ? "lock.open.fill" : "lock.fill")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(isUnlocked ? Color.accentColor : Color.white.opacity(0.88))
+                        .frame(width: 24, height: 24)
+                        .background {
+                            if isUnlocked {
+                                Circle()
+                                    .fill(Color.accentColor.opacity(0.22))
+                                    .overlay(
+                                        Circle()
+                                            .strokeBorder(Color.accentColor.opacity(0.45), lineWidth: 0.5)
+                                    )
+                            }
+                        }
+                }
+                .buttonStyle(.lyriftTactile(shape: .circle, tone: .lightOnDark, pressedScale: 0.94))
+                .help(
+                    model.settings.isClickThroughLocked
+                        ? L10n.Overlay.releaseOptionToRelockHelp
+                        : L10n.Overlay.lockClickThroughHelp
+                )
+                .accessibilityLabel(
+                    model.settings.isClickThroughLocked
+                        ? L10n.Overlay.releaseOptionToRelockHelp
+                        : L10n.Overlay.lockClickThroughHelp
+                )
             }
         }
         .padding(.horizontal, 8)
         .padding(.vertical, 4)
-        .background(
-            Capsule(style: .continuous)
-                .fill(Color.black.opacity(0.74))
-                .overlay(
-                    Capsule(style: .continuous)
-                        .strokeBorder(Color.white.opacity(0.18), lineWidth: 0.75)
+        .background {
+            controlBarBackground
+        }
+    }
+
+    private var controlBarBackground: some View {
+        let capsule = Capsule(style: .continuous)
+
+        return ZStack {
+            FloatingSurfaceShadow(
+                shape: capsule,
+                color: Color.black.opacity(0.26),
+                radius: 10,
+                y: 4
+            )
+
+            ZStack {
+                LyriftVisualEffectView(
+                    material: .popover,
+                    blendingMode: .behindWindow,
+                    state: .active,
+                    isEmphasized: true,
+                    allowsWindowDrag: false
                 )
-        )
-        .shadow(color: .black.opacity(0.28), radius: 10, x: 0, y: 4)
+
+                Color.black.opacity(0.22)
+
+                LinearGradient(
+                    stops: [
+                        .init(color: Color.white.opacity(0.10), location: 0.0),
+                        .init(color: .clear, location: 0.48)
+                    ],
+                    startPoint: .top,
+                    endPoint: .bottom
+                )
+            }
+            .clipShape(capsule)
+            .overlay {
+                capsule.strokeBorder(Color.white.opacity(0.24), lineWidth: 0.75)
+            }
+        }
     }
 
     private var barDivider: some View {
-        Divider()
-            .frame(height: 11)
-            .overlay(Color.white.opacity(0.20))
-            .padding(.horizontal, 2)
+        Rectangle()
+            .fill(Color.white.opacity(0.18))
+            .frame(width: 0.5, height: 12)
     }
 
     private func nonMusicSubtitle(for track: Track?) -> String {
