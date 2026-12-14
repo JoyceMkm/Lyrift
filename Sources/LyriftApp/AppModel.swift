@@ -272,8 +272,8 @@ public final class AppModel {
     }
 
     public nonisolated static func defaultBundleVersion() -> SemanticVersion {
-        let raw = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.2.0"
-        return SemanticVersion(parsing: raw) ?? SemanticVersion(major: 0, minor: 2, patch: 0)
+        let raw = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.3.0"
+        return SemanticVersion(parsing: raw) ?? SemanticVersion(major: 0, minor: 3, patch: 0)
     }
 
     public func start() {

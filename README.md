@@ -58,10 +58,10 @@ Unlike Electron overlays or tools relying on fragile Spotify session cookies or 
 
 - **Display, Localization & Styling**
   - **Bilingual UI**: Automatic **English** and **Simplified Chinese** (`en` / `zh-Hans`) localization following macOS system language preferences.
-  - **Modes**: Dual-line scrolling (active line + next line or translation) and Single-line minimal.
+  - **Optical Floating HUD**: Non-activating frosted glass pill (`NSVisualEffectView`) or Transparent background with depth-glide line transitions, supporting Dual-line scrolling (active line + next line or translation) and Single-line minimal modes.
   - **Typography**: 5 font families (Rounded, System Default, PingFang SC, Serif, Monospaced), 4 font weights, smooth **14–60 pt** scaling with center-bottom anchoring (zero horizontal drift).
-  - **Colors & Readability**: Quick color swatches + full RGB/opacity `ColorPicker` for primary and secondary/translation text; Frosted Glass (`NSVisualEffectView`) or Transparent background; 3-level text edge treatment (**None**, **Soft Shadow**, **Crisp Outline**).
-  - **Live Preview**: Two-tab native settings window (**Appearance** / **General**) with live lyrics preview and debounced settings persistence.
+  - **Colors & Readability**: Quick color swatches + full RGB/opacity `ColorPicker` for primary and secondary/translation text; 3-level text edge treatment (**None**, **Soft Shadow**, **Crisp Outline**).
+  - **Control Center Menu Bar & Native Settings**: Control Center-style menu bar popover (animated equalizer & live progress micro-bar) paired with a 3-tab native `NSToolbar` Settings window (**Appearance / Overlay / General**) featuring a **4-wallpaper live stage preview**, **5 style presets + Restore Defaults**, **Launch at Login (`SMAppService`)**, and debounced settings persistence.
 - **Spotify IPC & Playback Sync**
   - **Direct Apple Events**: Sends thread-safe `AESendMessage` events on a dedicated background queue to Spotify's live `pid_t` with a 1.5s timeout — zero main-thread stalls, zero `osascript` spawning, and two-tier property polling (1 property when stopped, 3 on unchanged track ID, 7 on track change).
   - **Podcast & Ad Filtering**: Automatically detects `spotify:episode:` and `spotify:ad:` items and skips lyrics queries cleanly.
@@ -83,6 +83,7 @@ Unlike Electron overlays or tools relying on fragile Spotify session cookies or 
 | Action | Shortcut |
 | :--- | :--- |
 | Open Settings | `⌘ ,` |
+| Switch Settings Tabs (Appearance / Overlay / General) | `⌘ 1` / `⌘ 2` / `⌘ 3` |
 | Zoom In / Out / Reset Font Size | `⌘ +` / `⌘ -` / `⌘ 0` |
 | Temporarily Drag, Scale & Adjust Offset | Hold pure `⌥ Option` over/near visible lyrics |
 | Open Settings from Unlocked Lyrics Bar | Double-click lyrics |
@@ -150,21 +151,21 @@ swift test
   By default, `scripts/build-app.sh` and `scripts/build-release.sh` use ad-hoc signing (`CODESIGN_IDENTITY="-"`). To keep macOS TCC Automation permissions intact across rebuilds and updates — or to distribute publicly with Hardened Runtime (`--options runtime --timestamp`) — set `CODESIGN_IDENTITY` to a persistent local self-signed Code Signing certificate (created in Keychain Access) or an Apple **`Developer ID Application: ...`** certificate:
   ```bash
   CODESIGN_IDENTITY="Developer ID Application: Your Name (TEAMID)" \
-    ./scripts/build-release.sh 0.2.0 arm64
+    ./scripts/build-release.sh 0.3.0 arm64
   ```
   Both scripts enforce `codesign --verify --deep --strict` before completing.
 - **Ed25519 Release Signatures (`LYRIFT_ED25519_PRIVATE_KEY_FILE`)**:
   To generate a companion `.dmg.sig` signature (signing the raw 32-byte SHA-256 digest of the DMG using CryptoKit Ed25519), provide a 32-byte raw key, Base64-encoded 32-byte seed, or RFC 8410 PKCS#8 PEM file:
   ```bash
   LYRIFT_ED25519_PRIVATE_KEY_FILE="/path/to/lyrift-ed25519.pem" \
-    ./scripts/build-release.sh 0.2.0 arm64
+    ./scripts/build-release.sh 0.3.0 arm64
   ```
   *(In CI environments, `LYRIFT_ED25519_PRIVATE_KEY` is also accepted directly as an environment secret.)*
 
 ### GitHub Actions CI & Release Workflows
 
 - **CI (`.github/workflows/ci.yml`)**: Runs `swift build` and `swift test` on `macos-15` for every push to `main` and every pull request.
-- **Release (`.github/workflows/release.yml`)**: Triggered on pushing a `v*` tag (e.g. `v0.2.0`). Runs `swift test`, invokes `./scripts/build-release.sh "$VERSION" arm64` using optional `CODESIGN_IDENTITY` and `LYRIFT_ED25519_PRIVATE_KEY` repository secrets, and publishes the `.dmg`, `.dmg.sha256`, and optional `.dmg.sig` assets to GitHub Releases (automatically marking tags containing `-` as prereleases).
+- **Release (`.github/workflows/release.yml`)**: Triggered on pushing a `v*` tag (e.g. `v0.3.0`). Runs `swift test`, invokes `./scripts/build-release.sh "$VERSION" arm64` using optional `CODESIGN_IDENTITY` and `LYRIFT_ED25519_PRIVATE_KEY` repository secrets, and publishes the `.dmg`, `.dmg.sha256`, and optional `.dmg.sig` assets to GitHub Releases (automatically marking tags containing `-` as prereleases).
 
 ---
 

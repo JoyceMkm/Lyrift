@@ -74,6 +74,7 @@ private enum PreviewWallpaper: String, CaseIterable, Identifiable {
 
 // MARK: - Main Settings View
 
+@MainActor
 struct SettingsView: View {
     @Bindable var model: AppModel
     var navigationState: SettingsNavigationState

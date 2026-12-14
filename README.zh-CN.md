@@ -58,10 +58,10 @@
 
 - **外观、双语本地化与排版**
   - **完整双语界面**：跟随 macOS 系统语言自动切换 **英文（`en`）** 与 **简体中文（`zh-Hans`）**，覆盖悬浮窗、菜单栏、设置面板及系统权限文案。
-  - **显示模式**：双行（当前行 + 下一行/翻译）与单行极简。
+  - **光学毛玻璃悬浮窗**：支持毛玻璃胶囊（`NSVisualEffectView`）与无背景透明模式，搭配景深切行动画，提供双行（当前行 + 下一行/翻译）与单行极简显示模式。
   - **字体与缩放**：5 种字体（圆体 / 系统默认 / 苹方 / 衬线 / 等宽）、4 档字重、**14–60 pt** 平滑缩放；水平中轴 + 底部锚定，调字号不偏移。
-  - **色彩与可读性**：主/副歌词均支持自定义取色器与快捷色板；毛玻璃 / 无背景两档背景；三档文字轮廓（**无** / **轻阴影** / **细描边**）。
-  - **实时预览**：简洁的 **外观 / 通用** 双分页面板，内置实时同步预览与防抖持久化保存。
+  - **色彩与可读性**：主/副歌词均支持自定义取色器与快捷色板；三档文字轮廓（**无** / **轻阴影** / **细描边**）。
+  - **控制中心菜单栏与原生设置面板**：控制中心风格菜单栏弹出面板（动态均衡器与实时进度微条），搭配三标签页原生 `NSToolbar` 设置窗口（**外观 / 悬浮窗 / 通用**），提供 **4 种壁纸实时舞台预览**、**5 套风格预设与恢复默认**、**登录时启动（`SMAppService`）** 及防抖持久化保存。
 - **Spotify IPC 与低能耗同步**
   - **原生 Apple Events**：在独立后台队列通过 `AESendMessage` 直连 Spotify 活跃进程 PID（1.5 秒超时），零主线程卡顿、零外部 `osascript` 进程；两级属性轮询（停止时仅查 1 项状态，同曲查 3 项，切歌查 7 项）。
   - **播客与广告过滤**：自动识别 `spotify:episode:` 与 `spotify:ad:` 并跳过歌词检索。
@@ -83,6 +83,7 @@
 | 操作 | 快捷键 |
 | :--- | :--- |
 | 打开设置 | `⌘ ,` |
+| 切换设置标签页（外观 / 悬浮窗 / 通用） | `⌘ 1` / `⌘ 2` / `⌘ 3` |
 | 放大 / 缩小 / 重置字号 | `⌘ +` / `⌘ -` / `⌘ 0` |
 | 临时拖动、缩放与调轴 | 歌词可见时按住纯 `⌥ Option` 并将指针移近歌词条 |
 | 解锁状态下打开设置 | 双击歌词条 |
@@ -150,21 +151,21 @@ swift test
   `scripts/build-app.sh` 与 `scripts/build-release.sh` 默认使用 ad-hoc 签名（`CODESIGN_IDENTITY="-"`）。若要跨更新保留 macOS TCC 自动化权限，或开启 Hardened Runtime（`--options runtime --timestamp`）用于公开发布，可将其设为钥匙串中的本地持久签名证书或 Apple **`Developer ID Application: ...`** 证书：
   ```bash
   CODESIGN_IDENTITY="Developer ID Application: Your Name (TEAMID)" \
-    ./scripts/build-release.sh 0.2.0 arm64
+    ./scripts/build-release.sh 0.3.0 arm64
   ```
   两个脚本在完成前都会执行严格的 `codesign --verify --deep --strict` 校验。
 - **Ed25519 发布签名（`LYRIFT_ED25519_PRIVATE_KEY_FILE`）**：
   如需为 DMG 生成配套 `.dmg.sig`（使用 CryptoKit Ed25519 对 DMG 原始 32 字节 SHA-256 摘要签名），传入 32 字节原始密钥文件、Base64 编码的 32 字节种子文件或 RFC 8410 PKCS#8 PEM 文件路径即可：
   ```bash
   LYRIFT_ED25519_PRIVATE_KEY_FILE="/path/to/lyrift-ed25519.pem" \
-    ./scripts/build-release.sh 0.2.0 arm64
+    ./scripts/build-release.sh 0.3.0 arm64
   ```
   （在 CI 环境中也可直接通过 `LYRIFT_ED25519_PRIVATE_KEY` 环境变量/Secret 传入。）
 
 ### GitHub Actions CI 与自动发布工作流
 
 - **持续集成（`.github/workflows/ci.yml`）**：每次推送到 `main` 或发起 Pull Request 时，在 `macos-15` 运行 `swift build` 与 `swift test`。
-- **自动发布（`.github/workflows/release.yml`）**：推送 `v*` 标签（如 `v0.2.0`）时触发，自动运行 `swift test`，使用可选仓库密钥 `CODESIGN_IDENTITY` 与 `LYRIFT_ED25519_PRIVATE_KEY` 调用 `./scripts/build-release.sh "$VERSION" arm64`，并将 `.dmg`、`.dmg.sha256` 及可选 `.dmg.sig` 发布至 GitHub Releases（包含 `-` 的标签自动标记为预发布版）。
+- **自动发布（`.github/workflows/release.yml`）**：推送 `v*` 标签（如 `v0.3.0`）时触发，自动运行 `swift test`，使用可选仓库密钥 `CODESIGN_IDENTITY` 与 `LYRIFT_ED25519_PRIVATE_KEY` 调用 `./scripts/build-release.sh "$VERSION" arm64`，并将 `.dmg`、`.dmg.sha256` 及可选 `.dmg.sig` 发布至 GitHub Releases（包含 `-` 的标签自动标记为预发布版）。
 
 ---
 

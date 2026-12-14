@@ -103,7 +103,7 @@ private enum MockLaunchAtLoginError: Error, LocalizedError {
 }
 
 private final class MockLaunchAtLoginService: LaunchAtLoginControlling, Sendable {
-    private struct State {
+    private struct State: Sendable {
         var currentStatus: LaunchAtLoginStatus
         var nextStatusOverride: LaunchAtLoginStatus?
         var nextError: Error?
