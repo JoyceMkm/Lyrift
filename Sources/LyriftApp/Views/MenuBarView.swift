@@ -4,6 +4,7 @@ import SwiftUI
 
 struct MenuBarView: View {
     @Bindable var model: AppModel
+    @State private var isPopoverVisible = false
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
@@ -47,6 +48,16 @@ struct MenuBarView: View {
         }
         .padding(14)
         .frame(width: 316)
+        .background {
+            LyriftWindowVisibilityObserver { visible in
+                if isPopoverVisible != visible {
+                    isPopoverVisible = visible
+                }
+            }
+            .frame(width: 0, height: 0)
+            .allowsHitTesting(false)
+            .accessibilityHidden(true)
+        }
         .animation(reduceMotion ? LyriftMotion.micro : LyriftMotion.snappy, value: layoutAnimationKey)
     }
 
@@ -72,7 +83,12 @@ struct MenuBarView: View {
     private var statusBadge: some View {
         HStack(spacing: 4.5) {
             if isPlaying {
-                AnimatedEqualizerBars(isPlaying: true, color: statusColor, size: 10)
+                AnimatedEqualizerBars(
+                    isPlaying: true,
+                    color: statusColor,
+                    size: 10,
+                    isActive: isPopoverVisible
+                )
             } else {
                 Circle()
                     .fill(statusColor)
@@ -102,7 +118,7 @@ struct MenuBarView: View {
             model.checkForUpdates(silent: false)
         } label: {
             ZStack(alignment: .topTrailing) {
-                if case .checking = model.updateState {
+                if case .checking = model.updateState, isPopoverVisible {
                     ProgressView()
                         .controlSize(.mini)
                         .scaleEffect(0.62)
@@ -205,7 +221,8 @@ struct MenuBarView: View {
                     snapshot: model.snapshot,
                     showTimeLabels: true,
                     barHeight: 2.5,
-                    tint: isPlaying ? .accentColor : Color.primary.opacity(0.38)
+                    tint: isPlaying ? .accentColor : Color.primary.opacity(0.38),
+                    isActive: isPopoverVisible
                 )
             }
         }
@@ -281,7 +298,7 @@ struct MenuBarView: View {
                 .truncationMode(.tail)
 
             if canReload {
-                if case .loading = model.lyricsState {
+                if case .loading = model.lyricsState, isPopoverVisible {
                     ProgressView()
                         .controlSize(.mini)
                         .scaleEffect(0.50)
@@ -591,7 +608,7 @@ struct MenuBarView: View {
             if case let .downloading(progress) = stage {
                 ProgressView(value: progress)
                     .controlSize(.small)
-            } else {
+            } else if isPopoverVisible {
                 ProgressView()
                     .controlSize(.small)
             }

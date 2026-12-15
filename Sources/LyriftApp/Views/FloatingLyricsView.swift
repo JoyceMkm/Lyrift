@@ -9,25 +9,9 @@ struct WindowDragOverlay: NSViewRepresentable {
 
     final class DragView: NSView {
         var onDoubleClick: (() -> Void)?
-        private var hoverTrackingArea: NSTrackingArea?
 
         override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
         override var mouseDownCanMoveWindow: Bool { true }
-
-        override func updateTrackingAreas() {
-            super.updateTrackingAreas()
-            if let existing = hoverTrackingArea {
-                removeTrackingArea(existing)
-            }
-            let area = NSTrackingArea(
-                rect: .zero,
-                options: [.mouseEnteredAndExited, .activeAlways, .inVisibleRect],
-                owner: self,
-                userInfo: nil
-            )
-            addTrackingArea(area)
-            hoverTrackingArea = area
-        }
 
         override func resetCursorRects() {
             super.resetCursorRects()
@@ -116,47 +100,43 @@ extension View {
 }
 
 /// Casts an outer-only floating elevation shadow behind a translucent `.behindWindow` glass surface
-/// without darkening its interior or wrapping `NSVisualEffectView` in a `.compositingGroup()`.
-private struct FloatingSurfaceShadow<S: Shape>: View {
-    let shape: S
+/// using a cached CoreAnimation `CALayer` + `evenOdd` cutout mask instead of a SwiftUI
+/// `.compositingGroup()` + `.blendMode(.destinationOut)` offscreen pass.
+private struct FloatingSurfaceShadow: View {
+    let cornerRadius: CGFloat?
     let color: Color
     let radius: CGFloat
     let y: CGFloat
 
     private var bleed: CGFloat {
-        ceil(radius * 2.2 + abs(y) + 4)
+        LyriftOuterShadowView.recommendedBleed(radius: radius, y: y)
     }
 
     var body: some View {
-        ZStack {
-            shape
-                .fill(Color.black)
-                .shadow(color: color, radius: radius, x: 0, y: y)
-
-            shape
-                .fill(Color.black)
-                .blendMode(.destinationOut)
-        }
-        .padding(bleed)
-        .compositingGroup()
+        LyriftOuterShadowView(
+            cornerRadius: cornerRadius,
+            color: color,
+            radius: radius,
+            y: y,
+            contentInset: bleed
+        )
         .padding(-bleed)
         .allowsHitTesting(false)
         .accessibilityHidden(true)
     }
 }
 
-/// Apple-style depth glide modifier for cinema-grade lyric line transitions.
+/// Apple-style pure-GPU depth glide modifier for cinema-grade lyric line transitions
+/// without per-frame CoreImage/Metal Gaussian blur texture reallocations.
 private struct LyricDepthGlideModifier: ViewModifier {
     let opacity: Double
     let offsetY: CGFloat
     let scale: CGFloat
-    let blurRadius: CGFloat
 
     func body(content: Content) -> some View {
         content
             .scaleEffect(scale)
             .offset(y: offsetY)
-            .blur(radius: blurRadius)
             .opacity(opacity)
     }
 }
@@ -314,12 +294,12 @@ struct FloatingLyricsView: View {
         }
         return .asymmetric(
             insertion: .modifier(
-                active: LyricDepthGlideModifier(opacity: 0, offsetY: 6, scale: 0.98, blurRadius: 1.5),
-                identity: LyricDepthGlideModifier(opacity: 1, offsetY: 0, scale: 1.0, blurRadius: 0)
+                active: LyricDepthGlideModifier(opacity: 0, offsetY: 6, scale: 0.98),
+                identity: LyricDepthGlideModifier(opacity: 1, offsetY: 0, scale: 1.0)
             ),
             removal: .modifier(
-                active: LyricDepthGlideModifier(opacity: 0, offsetY: -5, scale: 0.985, blurRadius: 1.2),
-                identity: LyricDepthGlideModifier(opacity: 1, offsetY: 0, scale: 1.0, blurRadius: 0)
+                active: LyricDepthGlideModifier(opacity: 0, offsetY: -5, scale: 0.985),
+                identity: LyricDepthGlideModifier(opacity: 1, offsetY: 0, scale: 1.0)
             )
         )
     }
@@ -330,8 +310,8 @@ struct FloatingLyricsView: View {
         }
         return .asymmetric(
             insertion: .modifier(
-                active: LyricDepthGlideModifier(opacity: 0, offsetY: 3, scale: 0.99, blurRadius: 0.6),
-                identity: LyricDepthGlideModifier(opacity: 1, offsetY: 0, scale: 1.0, blurRadius: 0)
+                active: LyricDepthGlideModifier(opacity: 0, offsetY: 3, scale: 0.99),
+                identity: LyricDepthGlideModifier(opacity: 1, offsetY: 0, scale: 1.0)
             ),
             removal: .opacity
         )
@@ -463,7 +443,7 @@ struct FloatingLyricsView: View {
         case .frostedPill:
             ZStack {
                 FloatingSurfaceShadow(
-                    shape: pillShape,
+                    cornerRadius: Self.pillCornerRadius,
                     color: Color.black.opacity(0.28),
                     radius: 14,
                     y: 5
@@ -678,7 +658,7 @@ struct FloatingLyricsView: View {
 
         return ZStack {
             FloatingSurfaceShadow(
-                shape: capsule,
+                cornerRadius: nil,
                 color: Color.black.opacity(0.26),
                 radius: 10,
                 y: 4

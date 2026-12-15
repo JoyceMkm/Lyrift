@@ -240,6 +240,9 @@ final class FloatingLyricsPanelController {
     }
 
     func updateClickThrough() {
+        if !model.settings.isClickThroughLocked || !model.isBaseOverlayVisible {
+            resetOptionGate()
+        }
         let interactive = model.isInteractiveMode
         applyAnchoredFrame(
             size: Self.panelSize(for: model.settings, isInteractive: interactive),
@@ -436,7 +439,27 @@ final class FloatingLyricsPanelController {
         )
     }
 
+    private var hasActiveOptionTracking: Bool {
+        optionGate.optionHeldSince != nil
+            || optionGate.isActive
+            || model.isOptionKeyPressed
+            || optionVerificationTimer != nil
+    }
+
     private func handleModifierFlagsUpdate(_ flags: NSEvent.ModifierFlags) {
+        guard model.isBaseOverlayVisible, model.settings.isClickThroughLocked else {
+            if hasActiveOptionTracking {
+                resetOptionGate()
+            }
+            return
+        }
+
+        // Fast-path: ignore everyday non-Option modifier keypresses (Shift/Cmd/Ctrl/CapsLock)
+        // when Option tracking is already idle.
+        if !OptionInteractionGate.isPureOptionPressed(flags) && !hasActiveOptionTracking {
+            return
+        }
+
         let isActive = optionGate.evaluate(
             flags: flags,
             mouseLocation: NSEvent.mouseLocation,
@@ -461,6 +484,7 @@ final class FloatingLyricsPanelController {
     }
 
     private func verifyLiveOptionState() {
+        guard hasActiveOptionTracking else { return }
         handleModifierFlagsUpdate(NSEvent.modifierFlags)
     }
 
@@ -540,22 +564,40 @@ final class FloatingLyricsPanelController {
 
         globalFlagsMonitor = NSEvent.addGlobalMonitorForEvents(matching: .flagsChanged) { [weak self] event in
             let flags = event.modifierFlags
-            Task { @MainActor [weak self] in
-                self?.handleModifierFlagsUpdate(flags)
+            if Thread.isMainThread {
+                MainActor.assumeIsolated {
+                    self?.handleModifierFlagsUpdate(flags)
+                }
+            } else {
+                Task { @MainActor [weak self] in
+                    self?.handleModifierFlagsUpdate(flags)
+                }
             }
         }
 
         localFlagsMonitor = NSEvent.addLocalMonitorForEvents(matching: .flagsChanged) { [weak self] event in
             let flags = event.modifierFlags
-            Task { @MainActor [weak self] in
-                self?.handleModifierFlagsUpdate(flags)
+            if Thread.isMainThread {
+                MainActor.assumeIsolated {
+                    self?.handleModifierFlagsUpdate(flags)
+                }
+            } else {
+                Task { @MainActor [weak self] in
+                    self?.handleModifierFlagsUpdate(flags)
+                }
             }
             return event
         }
 
         localMouseExitMonitor = NSEvent.addLocalMonitorForEvents(matching: .mouseExited) { [weak self] event in
-            Task { @MainActor [weak self] in
-                self?.verifyLiveOptionState()
+            if Thread.isMainThread {
+                MainActor.assumeIsolated {
+                    self?.verifyLiveOptionState()
+                }
+            } else {
+                Task { @MainActor [weak self] in
+                    self?.verifyLiveOptionState()
+                }
             }
             return event
         }

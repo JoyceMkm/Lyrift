@@ -1285,6 +1285,7 @@ final class SettingsWindowController: NSObject, NSWindowDelegate, NSToolbarDeleg
     private let model: AppModel
     private let navigationState = SettingsNavigationState()
     private var window: NSWindow?
+    private var lastWindowTopLeft: NSPoint?
 
     var isKeyWindow: Bool {
         window?.isKeyWindow ?? false
@@ -1317,6 +1318,8 @@ final class SettingsWindowController: NSObject, NSWindowDelegate, NSToolbarDeleg
         window.toolbarStyle = .preference
         window.toolbar = makeToolbar()
         window.title = navigationState.selectedTab.title
+        // Keep false under Swift ARC so `close()` never over-releases; we release `self.window`
+        // and detach `contentViewController` in `windowWillClose(_:)` to reclaim Settings memory.
         window.isReleasedWhenClosed = false
         window.delegate = self
 
@@ -1325,7 +1328,12 @@ final class SettingsWindowController: NSObject, NSWindowDelegate, NSToolbarDeleg
             height: navigationState.selectedTab.preferredContentHeight
         )
         window.setContentSize(initialSize)
-        window.center()
+
+        if let savedTopLeft = lastWindowTopLeft {
+            positionWindow(window, atTopLeft: savedTopLeft)
+        } else {
+            window.center()
+        }
 
         self.window = window
         NSApp.activate(ignoringOtherApps: true)
@@ -1357,6 +1365,24 @@ final class SettingsWindowController: NSObject, NSWindowDelegate, NSToolbarDeleg
     }
 
     func windowWillClose(_ notification: Notification) {
+        let closingWindow = (notification.object as? NSWindow) ?? window
+        if let closingWindow {
+            lastWindowTopLeft = NSPoint(x: closingWindow.frame.minX, y: closingWindow.frame.maxY)
+            closingWindow.delegate = nil
+            if let toolbar = closingWindow.toolbar {
+                for item in toolbar.items {
+                    item.target = nil
+                    item.action = nil
+                }
+                toolbar.delegate = nil
+            }
+            closingWindow.toolbar = nil
+            closingWindow.contentViewController = nil
+        }
+
+        if closingWindow == nil || closingWindow === self.window {
+            self.window = nil
+        }
         model.isSettingsWindowOpen = false
     }
 
@@ -1424,7 +1450,25 @@ final class SettingsWindowController: NSObject, NSWindowDelegate, NSToolbarDeleg
         return item
     }
 
-    // MARK: - Top-Left-Anchored Window Resizing
+    // MARK: - Top-Left-Anchored Window Positioning & Resizing
+
+    private func positionWindow(_ window: NSWindow, atTopLeft topLeft: NSPoint) {
+        let frameSize = window.frame.size
+        var origin = NSPoint(x: topLeft.x, y: topLeft.y - frameSize.height)
+
+        let targetScreen = NSScreen.screens.first(where: { screen in
+            screen.frame.contains(NSPoint(x: topLeft.x + 20, y: topLeft.y - 20))
+        }) ?? NSScreen.main ?? NSScreen.screens.first
+
+        if let visibleFrame = targetScreen?.visibleFrame {
+            let maxX = max(visibleFrame.minX, visibleFrame.maxX - frameSize.width)
+            let maxY = max(visibleFrame.minY, visibleFrame.maxY - frameSize.height)
+            origin.x = min(max(origin.x, visibleFrame.minX), maxX)
+            origin.y = min(max(origin.y, visibleFrame.minY), maxY)
+        }
+
+        window.setFrameOrigin(origin)
+    }
 
     private func resizeWindow(for tab: SettingsTab, animated: Bool) {
         guard let window else { return }
