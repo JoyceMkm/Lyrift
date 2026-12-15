@@ -5,27 +5,48 @@ public final class NetEaseProvider: LyricsProvider {
 
     private let session: URLSession
     private let userAgent = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Safari/605.1.15"
+    private let cookieHeader = "os=pc; appver=2.9.7; channel=netease"
 
     public init(session: URLSession? = nil) {
         self.session = session ?? LyricsURLSessionFactory.shared
     }
 
     public func fetchLyrics(for track: Track) async throws -> LyricsDocument? {
-        let title = (track.cleanedName.isEmpty ? track.name : track.cleanedName)
-            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let titleVariants = Self.resolvedTitleVariants(for: track)
         let artist = (track.primaryArtist.isEmpty ? track.artist : track.primaryArtist)
             .trimmingCharacters(in: .whitespacesAndNewlines)
-        let combinedQuery = "\(title) \(artist)".trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !combinedQuery.isEmpty else { return nil }
 
-        let songs = try await searchSongs(query: combinedQuery)
-        var ranked = Self.rankSongs(songs, for: track)
+        var queries: [String] = []
+        var seenQueries: Set<String> = []
+        func appendQuery(_ raw: String) {
+            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { return }
+            let key = trimmed.lowercased()
+            if seenQueries.insert(key).inserted {
+                queries.append(trimmed)
+            }
+        }
 
-        // Fallback to title-only search when combined query yields no qualifying candidate
-        // (e.g. cross-script artist names like "Jay Chou" vs "周杰伦"), protected by LyricsMatcher's strict rules.
-        if ranked.isEmpty, !title.isEmpty, title.caseInsensitiveCompare(combinedQuery) != .orderedSame {
-            let titleOnlySongs = try await searchSongs(query: title)
-            ranked = Self.rankSongs(titleOnlySongs, for: track)
+        if !artist.isEmpty {
+            for variant in titleVariants {
+                appendQuery("\(variant) \(artist)")
+            }
+        }
+        // Fallback to title-only search across variants (protected by LyricsMatcher's strict rules).
+        for variant in titleVariants {
+            appendQuery(variant)
+        }
+
+        guard !queries.isEmpty else { return nil }
+
+        var ranked: [NetEaseSong] = []
+        for query in queries {
+            let songs = try await searchSongs(query: query)
+            let qualifying = Self.rankSongs(songs, for: track)
+            if !qualifying.isEmpty {
+                ranked = qualifying
+                break
+            }
         }
 
         guard !ranked.isEmpty else { return nil }
@@ -33,8 +54,8 @@ public final class NetEaseProvider: LyricsProvider {
         var instrumentalFallback: LyricsDocument?
         var plainFallback: LyricsDocument?
 
-        // Inspect up to top 2 matching songs in case the first lacks synced lyrics.
-        for song in ranked.prefix(2) {
+        // Inspect up to top 4 matching songs in case earlier matches lack synced lyrics.
+        for song in ranked.prefix(4) {
             do {
                 guard let lyricResponse = try await fetchSongLyric(songID: song.id) else { continue }
                 guard let doc = Self.convertLyricResponse(lyricResponse, for: track) else { continue }
@@ -61,6 +82,60 @@ public final class NetEaseProvider: LyricsProvider {
         return instrumentalFallback ?? plainFallback
     }
 
+    public func searchCandidates(query: String, for track: Track) async throws -> [LyricsSearchCandidate] {
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return [] }
+
+        let songs = try await searchSongs(query: trimmed)
+        var seenIDs: Set<String> = []
+        var candidates: [LyricsSearchCandidate] = []
+        candidates.reserveCapacity(songs.count)
+
+        for song in songs {
+            let candidateID = "netease:\(song.id)"
+            guard seenIDs.insert(candidateID).inserted else { continue }
+
+            let metadata = Self.extractCandidateMetadata(from: song)
+            let score = LyricsMatcher.scoreManualCandidate(
+                query: trimmed,
+                track: track,
+                candidateTitle: song.name,
+                candidateArtist: metadata.artistNames,
+                candidateDuration: metadata.durationSec,
+                hasSyncedLyrics: false,
+                candidateTitleAliases: metadata.titleAliases,
+                candidateArtistAliases: metadata.artistAliases
+            )
+
+            let albumName = song.album?.name?.trimmingCharacters(in: .whitespacesAndNewlines)
+            candidates.append(
+                LyricsSearchCandidate(
+                    id: candidateID,
+                    provider: .netease,
+                    title: song.name,
+                    artist: metadata.artistNames,
+                    album: (albumName?.isEmpty == false) ? albumName : nil,
+                    duration: metadata.durationSec,
+                    hasSyncedLyrics: nil,
+                    score: score,
+                    payload: .netease(songID: song.id)
+                )
+            )
+        }
+
+        return candidates.sorted { $0.score > $1.score }
+    }
+
+    public func fetchCandidate(_ candidate: LyricsSearchCandidate, for track: Track) async throws -> LyricsDocument? {
+        guard case let .netease(songID) = candidate.payload else {
+            return nil
+        }
+        guard let response = try await fetchSongLyric(songID: songID) else {
+            return nil
+        }
+        return Self.convertLyricResponse(response, for: track)
+    }
+
     private func searchSongs(query: String) async throws -> [NetEaseSong] {
         guard let url = URL(string: "https://music.163.com/api/search/get/web") else { return [] }
 
@@ -68,6 +143,7 @@ public final class NetEaseProvider: LyricsProvider {
         request.httpMethod = "POST"
         request.setValue(userAgent, forHTTPHeaderField: "User-Agent")
         request.setValue("https://music.163.com/", forHTTPHeaderField: "Referer")
+        request.setValue(cookieHeader, forHTTPHeaderField: "Cookie")
         request.setValue("application/x-www-form-urlencoded; charset=UTF-8", forHTTPHeaderField: "Content-Type")
 
         var form = URLComponents()
@@ -76,7 +152,7 @@ public final class NetEaseProvider: LyricsProvider {
             URLQueryItem(name: "type", value: "1"),
             URLQueryItem(name: "offset", value: "0"),
             URLQueryItem(name: "total", value: "true"),
-            URLQueryItem(name: "limit", value: "8")
+            URLQueryItem(name: "limit", value: "15")
         ]
         request.httpBody = form.percentEncodedQuery?.data(using: .utf8)
 
@@ -107,6 +183,7 @@ public final class NetEaseProvider: LyricsProvider {
         var request = URLRequest(url: url)
         request.setValue(userAgent, forHTTPHeaderField: "User-Agent")
         request.setValue("https://music.163.com/", forHTTPHeaderField: "Referer")
+        request.setValue(cookieHeader, forHTTPHeaderField: "Cookie")
 
         let (data, response) = try await session.data(for: request)
         guard let http = response as? HTTPURLResponse else {
@@ -126,20 +203,51 @@ public final class NetEaseProvider: LyricsProvider {
     public static func rankSongs(_ songs: [NetEaseSong], for track: Track) -> [NetEaseSong] {
         songs
             .map { song -> (song: NetEaseSong, score: Double) in
-                let artistNames = (song.artists ?? []).map(\.name).joined(separator: ", ")
-                let durationSec = song.duration.map { Double($0) / 1000.0 }
+                let metadata = extractCandidateMetadata(from: song)
                 let score = LyricsMatcher.scoreCandidate(
                     track: track,
                     candidateTitle: song.name,
-                    candidateArtist: artistNames,
-                    candidateDuration: durationSec,
-                    hasSyncedLyrics: false
+                    candidateArtist: metadata.artistNames,
+                    candidateDuration: metadata.durationSec,
+                    hasSyncedLyrics: false,
+                    candidateTitleAliases: metadata.titleAliases,
+                    candidateArtistAliases: metadata.artistAliases
                 )
                 return (song, score)
             }
             .filter { $0.score >= 0.45 }
             .sorted { $0.score > $1.score }
             .map(\.song)
+    }
+
+    private static func extractCandidateMetadata(
+        from song: NetEaseSong
+    ) -> (artistNames: String, durationSec: TimeInterval?, titleAliases: [String], artistAliases: [String]) {
+        let artists = song.artists ?? []
+        let artistNames = artists.map(\.name).joined(separator: ", ")
+        let durationSec = song.duration.flatMap { $0 > 0 ? Double($0) / 1000.0 : nil }
+
+        var titleAliases: [String] = []
+        if let alias = song.alias { titleAliases.append(contentsOf: alias) }
+        if let tns = song.tns { titleAliases.append(contentsOf: tns) }
+
+        var artistAliases: [String] = []
+        for artist in artists {
+            artistAliases.append(artist.name)
+            if let alias = artist.alias { artistAliases.append(contentsOf: alias) }
+            if let tns = artist.tns { artistAliases.append(contentsOf: tns) }
+        }
+
+        return (artistNames, durationSec, titleAliases, artistAliases)
+    }
+
+    private static func resolvedTitleVariants(for track: Track) -> [String] {
+        let variants = track.searchTitleVariants
+        if !variants.isEmpty {
+            return variants
+        }
+        let raw = track.name.trimmingCharacters(in: .whitespacesAndNewlines)
+        return raw.isEmpty ? [] : [raw]
     }
 
     public static func convertLyricResponse(_ response: NetEaseLyricResponse, for track: Track) -> LyricsDocument? {
@@ -227,25 +335,95 @@ public struct NetEaseSearchResult: Decodable, Sendable {
     public let songs: [NetEaseSong]?
 }
 
+public struct NetEaseAlbum: Decodable, Equatable, Sendable {
+    public let name: String?
+
+    public init(name: String? = nil) {
+        self.name = name
+    }
+}
+
 public struct NetEaseSong: Decodable, Equatable, Sendable {
     public let id: Int
     public let name: String
     public let duration: Int?
     public let artists: [NetEaseArtist]?
+    public let alias: [String]?
+    public let tns: [String]?
+    public let album: NetEaseAlbum?
 
-    public init(id: Int, name: String, duration: Int?, artists: [NetEaseArtist]?) {
+    public init(
+        id: Int,
+        name: String,
+        duration: Int?,
+        artists: [NetEaseArtist]?,
+        alias: [String]? = nil,
+        tns: [String]? = nil,
+        album: NetEaseAlbum? = nil
+    ) {
         self.id = id
         self.name = name
         self.duration = duration
         self.artists = artists
+        self.alias = alias
+        self.tns = tns
+        self.album = album
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case id
+        case name
+        case duration
+        case artists
+        case alias
+        case tns
+        case transNames
+        case album
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.id = try c.decode(Int.self, forKey: .id)
+        self.name = try c.decode(String.self, forKey: .name)
+        self.duration = try c.decodeIfPresent(Int.self, forKey: .duration)
+        self.artists = try c.decodeIfPresent([NetEaseArtist].self, forKey: .artists)
+        self.alias = try c.decodeIfPresent([String].self, forKey: .alias)
+        let primaryTns = try c.decodeIfPresent([String].self, forKey: .tns)
+        let altTns = try c.decodeIfPresent([String].self, forKey: .transNames)
+        self.tns = primaryTns ?? altTns
+        self.album = try c.decodeIfPresent(NetEaseAlbum.self, forKey: .album)
     }
 }
 
 public struct NetEaseArtist: Decodable, Equatable, Sendable {
     public let name: String
+    public let alias: [String]?
+    public let tns: [String]?
 
-    public init(name: String) {
+    public init(
+        name: String,
+        alias: [String]? = nil,
+        tns: [String]? = nil
+    ) {
         self.name = name
+        self.alias = alias
+        self.tns = tns
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case name
+        case alias
+        case tns
+        case transNames
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.name = try c.decode(String.self, forKey: .name)
+        self.alias = try c.decodeIfPresent([String].self, forKey: .alias)
+        let primaryTns = try c.decodeIfPresent([String].self, forKey: .tns)
+        let altTns = try c.decodeIfPresent([String].self, forKey: .transNames)
+        self.tns = primaryTns ?? altTns
     }
 }
 

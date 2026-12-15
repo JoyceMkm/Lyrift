@@ -75,17 +75,29 @@ public actor LyricsCache {
         }
     }
 
+    public static func ttl(for document: LyricsDocument) -> TimeInterval {
+        if document.isUserSelected {
+            return syncedTTL
+        }
+        return ttl(for: document.kind)
+    }
+
     public static func isCacheCompatible(_ document: LyricsDocument, with preference: ProviderPreference) -> Bool {
+        if document.isUserSelected {
+            return true
+        }
         switch preference {
         case .auto:
             return true
         case .lrclibOnly:
             return document.provider == .lrclib
         case .neteaseFirst:
-            if document.provider == .lrclib && !document.hasTranslation {
-                return false
+            if document.provider == .netease {
+                return true
             }
-            return true
+            return document.hasTranslation
+        case .kugouFirst:
+            return document.provider == .kugou
         }
     }
 
@@ -286,7 +298,7 @@ public actor LyricsCache {
     }
 
     private func isExpired(_ document: LyricsDocument) -> Bool {
-        clock().timeIntervalSince(document.fetchedAt) >= Self.ttl(for: document.kind)
+        clock().timeIntervalSince(document.fetchedAt) >= Self.ttl(for: document)
     }
 
     private func storeInMemory(_ document: LyricsDocument, forKey key: String) {
