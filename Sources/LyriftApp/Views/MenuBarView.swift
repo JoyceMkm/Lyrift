@@ -5,6 +5,8 @@ import SwiftUI
 struct MenuBarView: View {
     @Bindable var model: AppModel
     @State private var isPopoverVisible = false
+    @State private var isLyricsPickerExpanded = false
+    @State private var pickerQuery = ""
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
@@ -33,8 +35,19 @@ struct MenuBarView: View {
 
             nowPlayingCard
 
+            if isLyricsPickerExpanded && canSearchLyrics {
+                lyricsPickerCard
+                    .transition(bannerTransition)
+            }
+
             if case let .failed(message) = model.lyricsState, model.snapshot.track != nil {
                 lyricsFailedBanner(message)
+                    .transition(bannerTransition)
+            } else if case .notFound = model.lyricsState,
+                      model.snapshot.track != nil,
+                      !isLyricsPickerExpanded
+            {
+                lyricsNotFoundBanner
                     .transition(bannerTransition)
             }
 
@@ -59,6 +72,14 @@ struct MenuBarView: View {
             .accessibilityHidden(true)
         }
         .animation(reduceMotion ? LyriftMotion.micro : LyriftMotion.snappy, value: layoutAnimationKey)
+        .onChange(of: model.snapshot.track?.cacheKey) { _, _ in
+            if isLyricsPickerExpanded {
+                isLyricsPickerExpanded = false
+            }
+            if !pickerQuery.isEmpty {
+                pickerQuery = ""
+            }
+        }
     }
 
     // MARK: - 1. Header Bar
@@ -191,8 +212,14 @@ struct MenuBarView: View {
                             .lineLimit(1)
                             .truncationMode(.tail)
 
-                        sourceStatusPill
-                            .padding(.top, 2.5)
+                        HStack(spacing: 4) {
+                            sourceStatusPill
+
+                            if canSearchLyrics {
+                                manualSearchTriggerButton
+                            }
+                        }
+                        .padding(.top, 2.5)
                     } else {
                         Text(
                             model.snapshot.isSpotifyRunning
@@ -343,6 +370,181 @@ struct MenuBarView: View {
                         .strokeBorder(Color.primary.opacity(0.09), lineWidth: 0.5)
                 )
         }
+    }
+
+    private var manualSearchTriggerButton: some View {
+        Button {
+            toggleLyricsPicker()
+        } label: {
+            Image(systemName: "magnifyingglass")
+                .font(.system(size: 8.5, weight: .semibold))
+                .foregroundStyle(isLyricsPickerExpanded ? Color.accentColor : Color.secondary)
+                .frame(height: 11)
+        }
+        .buttonStyle(
+            MenuBarPillButtonStyle(
+                tint: isLyricsPickerExpanded ? .accentColor : nil,
+                isEmphasized: isLyricsPickerExpanded,
+                horizontalPadding: 5.5,
+                verticalPadding: 2.5,
+                pressedScale: 0.94
+            )
+        )
+        .fixedSize()
+        .help(L10n.LyricsPicker.buttonHelp)
+        .accessibilityLabel(L10n.LyricsPicker.buttonHelp)
+    }
+
+    // MARK: - 2b. Inline Manual Lyrics Search & Candidate Picker
+
+    private var lyricsPickerCard: some View {
+        let isApplyingAny = model.applyingCandidateID != nil
+        let isSearchDisabled = pickerQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || isApplyingAny
+
+        return VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 5) {
+                HStack(spacing: 5) {
+                    Image(systemName: "magnifyingglass")
+                        .font(.system(size: 10, weight: .medium))
+                        .foregroundStyle(.tertiary)
+
+                    TextField(L10n.LyricsPicker.searchPlaceholder, text: $pickerQuery)
+                        .textFieldStyle(.plain)
+                        .font(.system(size: 11.5))
+                        .onSubmit {
+                            submitPickerSearch()
+                        }
+                        .disabled(isApplyingAny)
+
+                    if !pickerQuery.isEmpty && !isApplyingAny {
+                        Button {
+                            pickerQuery = ""
+                        } label: {
+                            Image(systemName: "xmark.circle.fill")
+                                .font(.system(size: 10.5))
+                                .foregroundStyle(.tertiary)
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel(L10n.Settings.clear)
+                    }
+                }
+                .padding(.horizontal, 7.5)
+                .padding(.vertical, 4.5)
+                .background(
+                    RoundedRectangle(cornerRadius: 7, style: .continuous)
+                        .fill(Color(nsColor: .controlBackgroundColor).opacity(colorScheme == .dark ? 0.52 : 0.85))
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: 7, style: .continuous)
+                        .strokeBorder(Color.primary.opacity(colorScheme == .dark ? 0.14 : 0.12), lineWidth: 0.5)
+                )
+
+                Button {
+                    submitPickerSearch()
+                } label: {
+                    Text(L10n.LyricsPicker.searchButton)
+                        .font(.system(size: 10.5, weight: .semibold))
+                        .foregroundStyle(isSearchDisabled ? Color.secondary : Color.accentColor)
+                        .lineLimit(1)
+                }
+                .buttonStyle(
+                    MenuBarPillButtonStyle(
+                        tint: isSearchDisabled ? nil : .accentColor,
+                        isEmphasized: !isSearchDisabled,
+                        horizontalPadding: 8,
+                        verticalPadding: 4.5,
+                        pressedScale: 0.95
+                    )
+                )
+                .fixedSize()
+                .disabled(isSearchDisabled)
+
+                Button {
+                    closeLyricsPicker()
+                } label: {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 9.5, weight: .semibold))
+                        .foregroundStyle(.secondary)
+                        .frame(width: 22, height: 22)
+                }
+                .buttonStyle(.lyriftTactile(shape: .circle, tone: .adaptive, pressedScale: 0.90))
+                .help(L10n.LyricsPicker.close)
+                .accessibilityLabel(L10n.LyricsPicker.close)
+            }
+
+            if let errorMessage = model.candidateSearchError, !errorMessage.isEmpty {
+                HStack(alignment: .top, spacing: 5) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundStyle(.orange)
+                        .padding(.top, 1)
+                    Text(errorMessage)
+                        .font(.system(size: 10))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(2)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+            }
+
+            if model.isSearchingCandidates {
+                HStack(spacing: 6) {
+                    if isPopoverVisible {
+                        ProgressView()
+                            .controlSize(.mini)
+                            .scaleEffect(0.68)
+                            .frame(width: 12, height: 12)
+                    }
+                    Text(L10n.LyricsPicker.searching)
+                        .font(.system(size: 11))
+                        .foregroundStyle(.secondary)
+                }
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 10)
+            } else if model.candidateSearchResults.isEmpty {
+                if model.candidateSearchError == nil {
+                    HStack(spacing: 5) {
+                        Image(systemName: "text.magnifyingglass")
+                            .font(.system(size: 10.5))
+                            .foregroundStyle(.tertiary)
+                        Text(L10n.LyricsPicker.noResults)
+                            .font(.system(size: 11))
+                            .foregroundStyle(.secondary)
+                    }
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 10)
+                }
+            } else {
+                cardHairlineDivider
+
+                ScrollView(.vertical, showsIndicators: true) {
+                    VStack(spacing: 3) {
+                        ForEach(model.candidateSearchResults) { candidate in
+                            LyricsCandidateRow(
+                                candidate: candidate,
+                                isApplying: model.applyingCandidateID == candidate.id,
+                                isDisabled: isApplyingAny,
+                                isPopoverVisible: isPopoverVisible
+                            ) {
+                                Task {
+                                    let applied = await model.applyLyricsCandidate(candidate)
+                                    if applied {
+                                        closeLyricsPicker()
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    .padding(.vertical, 1)
+                }
+                .frame(height: min(180, CGFloat(model.candidateSearchResults.count) * 46))
+            }
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 9)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .lyriftCardSurface(cornerRadius: 11)
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel(L10n.LyricsPicker.title)
     }
 
     private var playbackControlCluster: some View {
@@ -724,35 +926,86 @@ struct MenuBarView: View {
     }
 
     private func lyricsFailedBanner(_ message: String) -> some View {
-        HStack(alignment: .center, spacing: 8) {
-            Image(systemName: "wifi.exclamationmark")
-                .font(.system(size: 13, weight: .semibold))
-                .foregroundStyle(.orange)
-
-            VStack(alignment: .leading, spacing: 2) {
-                Text(L10n.MenuBar.lyricsFailedBannerTitle)
-                    .font(.system(size: 11, weight: .semibold))
+        VStack(alignment: .leading, spacing: 7) {
+            HStack(alignment: .top, spacing: 7) {
+                Image(systemName: "wifi.exclamationmark")
+                    .font(.system(size: 12.5, weight: .semibold))
                     .foregroundStyle(.orange)
-                if !message.isEmpty {
-                    Text(message)
-                        .font(.system(size: 10))
-                        .foregroundStyle(.secondary)
-                        .lineLimit(2)
+                    .padding(.top, 1)
+
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(L10n.MenuBar.lyricsFailedBannerTitle)
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(.orange)
+                    if !message.isEmpty {
+                        Text(message)
+                            .font(.system(size: 10))
+                            .foregroundStyle(.secondary)
+                            .lineLimit(2)
+                    }
                 }
             }
 
-            Spacer(minLength: 4)
+            HStack(spacing: 6) {
+                Button(L10n.MenuBar.retry) {
+                    model.reloadCurrentLyrics()
+                }
+                .controlSize(.small)
+                .buttonStyle(.bordered)
 
-            Button(L10n.MenuBar.retry) {
-                model.reloadCurrentLyrics()
+                if canSearchLyrics {
+                    Button {
+                        openLyricsPicker()
+                    } label: {
+                        HStack(spacing: 3.5) {
+                            Image(systemName: "magnifyingglass")
+                                .font(.system(size: 9.5, weight: .semibold))
+                            Text(L10n.LyricsPicker.searchButton)
+                        }
+                    }
+                    .controlSize(.small)
+                    .buttonStyle(.bordered)
+                    .help(L10n.LyricsPicker.buttonHelp)
+                }
             }
-            .controlSize(.small)
-            .buttonStyle(.bordered)
         }
         .padding(.horizontal, 10)
         .padding(.vertical, 8.5)
         .frame(maxWidth: .infinity, alignment: .leading)
         .lyriftCardSurface(cornerRadius: 10, tint: .orange)
+    }
+
+    private var lyricsNotFoundBanner: some View {
+        HStack(alignment: .center, spacing: 8) {
+            Image(systemName: "text.magnifyingglass")
+                .font(.system(size: 12.5, weight: .medium))
+                .foregroundStyle(.secondary)
+
+            Text(L10n.LyricsPicker.noResults)
+                .font(.system(size: 11, weight: .medium))
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+                .truncationMode(.tail)
+
+            Spacer(minLength: 4)
+
+            Button {
+                openLyricsPicker()
+            } label: {
+                HStack(spacing: 3.5) {
+                    Image(systemName: "magnifyingglass")
+                        .font(.system(size: 9.5, weight: .semibold))
+                    Text(L10n.LyricsPicker.searchButton)
+                }
+            }
+            .controlSize(.small)
+            .buttonStyle(.bordered)
+            .help(L10n.LyricsPicker.buttonHelp)
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 8)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .lyriftCardSurface(cornerRadius: 10)
     }
 
     // MARK: - 6. Footer Action Bar
@@ -850,8 +1103,52 @@ struct MenuBarView: View {
         .opacity.combined(with: .scale(scale: 0.98))
     }
 
+    private var canSearchLyrics: Bool {
+        model.snapshot.track != nil && model.lyricsState != .notApplicable
+    }
+
+    private var isLyricsNotFoundBannerVisible: Bool {
+        if case .notFound = model.lyricsState {
+            return model.snapshot.track != nil && !isLyricsPickerExpanded
+        }
+        return false
+    }
+
     private var showTimingOffsetRow: Bool {
         model.snapshot.track != nil && model.lyricsState != .notApplicable
+    }
+
+    private func openLyricsPicker() {
+        guard canSearchLyrics else { return }
+        let defaultQuery = model.defaultCandidateSearchQuery()
+        pickerQuery = defaultQuery
+        withAnimation(reduceMotion ? LyriftMotion.micro : LyriftMotion.snappy) {
+            isLyricsPickerExpanded = true
+        }
+        if !defaultQuery.isEmpty {
+            model.searchLyricsCandidates(query: defaultQuery)
+        }
+    }
+
+    private func closeLyricsPicker() {
+        withAnimation(reduceMotion ? LyriftMotion.micro : LyriftMotion.snappy) {
+            isLyricsPickerExpanded = false
+        }
+        model.clearCandidateSearch()
+    }
+
+    private func toggleLyricsPicker() {
+        if isLyricsPickerExpanded {
+            closeLyricsPicker()
+        } else {
+            openLyricsPicker()
+        }
+    }
+
+    private func submitPickerSearch() {
+        let trimmed = pickerQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        model.searchLyricsCandidates(query: trimmed)
     }
 
     private var isPlaying: Bool {
@@ -1016,6 +1313,8 @@ struct MenuBarView: View {
         let isPermissionDenied: Bool
         let hasBridgeError: Bool
         let isLyricsFailedWithTrack: Bool
+        let isLyricsNotFoundBannerVisible: Bool
+        let isLyricsPickerExpanded: Bool
         let showTimingOffsetRow: Bool
     }
 
@@ -1033,6 +1332,8 @@ struct MenuBarView: View {
             isPermissionDenied: model.isAutomationPermissionDenied,
             hasBridgeError: !model.isAutomationPermissionDenied && model.lastBridgeError != nil,
             isLyricsFailedWithTrack: isLyricsFailed && model.snapshot.track != nil,
+            isLyricsNotFoundBannerVisible: isLyricsNotFoundBannerVisible,
+            isLyricsPickerExpanded: isLyricsPickerExpanded && canSearchLyrics,
             showTimingOffsetRow: showTimingOffsetRow
         )
     }
@@ -1344,5 +1645,180 @@ private struct MenuBarPillButtonStyle: ButtonStyle {
             }
             return Color.primary.opacity(isHovered ? 0.17 : 0.09)
         }
+    }
+}
+
+// MARK: - Manual Lyrics Candidate Row
+
+private struct LyricsCandidateRow: View {
+    let candidate: LyricsSearchCandidate
+    let isApplying: Bool
+    let isDisabled: Bool
+    let isPopoverVisible: Bool
+    let action: () -> Void
+
+    var body: some View {
+        Button(action: action) {
+            VStack(alignment: .leading, spacing: 3) {
+                HStack(alignment: .center, spacing: 6) {
+                    Text(candidate.title)
+                        .font(.system(size: 11.5, weight: .semibold))
+                        .foregroundStyle(.primary)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+
+                    Spacer(minLength: 4)
+
+                    if isApplying {
+                        if isPopoverVisible {
+                            ProgressView()
+                                .controlSize(.mini)
+                                .scaleEffect(0.60)
+                                .frame(width: 12, height: 12)
+                        }
+                    } else if let duration = candidate.duration, duration > 0 {
+                        Text(PlaybackProgressMicroBar.formatTime(duration))
+                            .font(.system(size: 9.5, weight: .medium, design: .rounded))
+                            .monospacedDigit()
+                            .foregroundStyle(.tertiary)
+                            .fixedSize()
+                    }
+                }
+
+                HStack(alignment: .center, spacing: 4) {
+                    Text(candidate.artist.isEmpty ? L10n.MenuBar.unknownArtist : candidate.artist)
+                        .font(.system(size: 10))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+
+                    Spacer(minLength: 4)
+
+                    CandidateMicroBadge(
+                        text: candidate.provider.displayName,
+                        tint: providerTint
+                    )
+
+                    if candidate.isInstrumental {
+                        CandidateMicroBadge(
+                            text: L10n.LyricsPicker.instrumentalBadge,
+                            tint: .purple
+                        )
+                    } else if candidate.hasSyncedLyrics == true {
+                        CandidateMicroBadge(
+                            text: L10n.LyricsPicker.syncedBadge,
+                            tint: .green
+                        )
+                    } else if candidate.hasSyncedLyrics == false {
+                        CandidateMicroBadge(
+                            text: L10n.LyricsPicker.plainBadge,
+                            tint: nil
+                        )
+                    }
+                }
+            }
+            .padding(.horizontal, 7.5)
+            .padding(.vertical, 5.5)
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .buttonStyle(LyricsCandidateRowButtonStyle(isApplying: isApplying, isRowDisabled: isDisabled))
+        .disabled(isDisabled)
+        .opacity(isDisabled && !isApplying ? 0.55 : 1.0)
+        .animation(LyriftMotion.micro, value: isApplying)
+    }
+
+    private var providerTint: Color {
+        switch candidate.provider {
+        case .lrclib: return .blue
+        case .netease: return .red
+        case .kugou: return .teal
+        }
+    }
+}
+
+private struct LyricsCandidateRowButtonStyle: ButtonStyle {
+    let isApplying: Bool
+    let isRowDisabled: Bool
+
+    func makeBody(configuration: Configuration) -> some View {
+        RowBody(
+            configuration: configuration,
+            isApplying: isApplying,
+            isRowDisabled: isRowDisabled
+        )
+    }
+
+    private struct RowBody: View {
+        let configuration: ButtonStyleConfiguration
+        let isApplying: Bool
+        let isRowDisabled: Bool
+
+        @State private var isHovered = false
+        @Environment(\.colorScheme) private var colorScheme
+        @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+        private let shape = RoundedRectangle(cornerRadius: 7, style: .continuous)
+
+        var body: some View {
+            configuration.label
+                .background(shape.fill(rowFillColor))
+                .overlay(shape.strokeBorder(rowBorderColor, lineWidth: 0.5))
+                .contentShape(shape)
+                .scaleEffect((configuration.isPressed && !isRowDisabled && !reduceMotion) ? 0.985 : 1.0)
+                .animation(reduceMotion ? LyriftMotion.micro : LyriftMotion.snappy, value: configuration.isPressed)
+                .animation(LyriftMotion.micro, value: isHovered)
+                .onHover { isHovered = $0 }
+        }
+
+        private var rowFillColor: Color {
+            let dark = colorScheme == .dark
+            if isApplying {
+                return Color.accentColor.opacity(dark ? 0.20 : 0.13)
+            }
+            if configuration.isPressed && !isRowDisabled {
+                return Color.primary.opacity(dark ? 0.14 : 0.10)
+            }
+            if isHovered && !isRowDisabled {
+                return Color.primary.opacity(dark ? 0.095 : 0.065)
+            }
+            return Color.primary.opacity(dark ? 0.03 : 0.025)
+        }
+
+        private var rowBorderColor: Color {
+            let dark = colorScheme == .dark
+            if isApplying {
+                return Color.accentColor.opacity(dark ? 0.42 : 0.30)
+            }
+            if isHovered && !isRowDisabled {
+                return Color.primary.opacity(dark ? 0.16 : 0.12)
+            }
+            return Color.primary.opacity(dark ? 0.06 : 0.05)
+        }
+    }
+}
+
+private struct CandidateMicroBadge: View {
+    let text: String
+    let tint: Color?
+
+    @Environment(\.colorScheme) private var colorScheme
+
+    var body: some View {
+        let dark = colorScheme == .dark
+        let fill: Color = tint.map { $0.opacity(dark ? 0.20 : 0.12) }
+            ?? Color.primary.opacity(dark ? 0.10 : 0.065)
+        let stroke: Color = tint.map { $0.opacity(dark ? 0.34 : 0.24) }
+            ?? Color.primary.opacity(dark ? 0.14 : 0.10)
+        let foreground: Color = tint ?? .secondary
+
+        Text(text)
+            .font(.system(size: 8.5, weight: .semibold))
+            .foregroundStyle(foreground)
+            .lineLimit(1)
+            .fixedSize()
+            .padding(.horizontal, 5)
+            .padding(.vertical, 1.5)
+            .background(Capsule(style: .continuous).fill(fill))
+            .overlay(Capsule(style: .continuous).strokeBorder(stroke, lineWidth: 0.5))
     }
 }

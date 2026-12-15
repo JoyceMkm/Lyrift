@@ -24,15 +24,15 @@ Zero API keys · Zero `sp_dc` cookies · Zero private `MediaRemote` APIs · ~1.3
 
 **Lyrift** is a minimal, zero-dependency macOS menu bar app written purely in **Swift 6, SwiftUI, and AppKit (`NSPanel`)** that displays real-time synchronized floating lyrics for the **Spotify macOS desktop client**.
 
-Unlike Electron overlays or tools relying on fragile Spotify session cookies or Apple private frameworks, Lyrift combines direct CoreServices Apple Events with concurrent public synced-lyrics providers (`LRCLIB` + `NetEase Cloud Music`) to stay fast, energy-efficient, and tiny.
+Unlike Electron overlays or tools relying on fragile Spotify session cookies or Apple private frameworks, Lyrift combines direct CoreServices Apple Events with concurrent public synced-lyrics providers (`LRCLIB` + `NetEase Cloud Music` + `Kugou`) and an inline manual lyrics picker to stay fast, accurate, energy-efficient, and tiny.
 
 ---
 
 ## Why Lyrift?
 
-- **Immune to macOS 15.4+ `MediaRemote` restrictions** — Never touches Apple's private `MediaRemote.framework`. Pairs `DistributedNotificationCenter` (`com.spotify.client.PlaybackStateChanged`) for instant track/state updates with thread-safe direct Apple Events (`AESendMessage` targeting Spotify's live PID, 1.5s timeout, 1/3/7-property two-tier polling) — no background `NSAppleScript`, no `osascript` subprocesses, never accidentally launches Spotify, and automatically ignores podcasts and ads (`spotify:episode:` / `spotify:ad:`).
-- **No Spotify Developer account, OAuth, or `sp_dc` cookies** — Immune to Spotify's web-player TOTP / `color-lyrics` lockouts. Queries **LRCLIB** and **NetEase Cloud Music** concurrently with preference ordering, bilingual `tlyric` translation support, CJK Traditional/Simplified + bigram matching, and strict artist+duration guardrails against wrong-song matches.
-- **Ultra-low energy & native macOS overlay (~1.3 MB DMG)** — Built on a non-activating borderless `NSPanel` that floats above fullscreen apps and across all Spaces without stealing focus. Uses an **event-driven next-line transition timer** (zero 80ms polling; completely paused when hidden, paused, or past the last line) and ships with full **English & Simplified Chinese** UI localization.
+- **Immune to macOS 15.4+ `MediaRemote` restrictions** — Never touches Apple's private `MediaRemote.framework`. Pairs `DistributedNotificationCenter` (`com.spotify.client.PlaybackStateChanged`) for instant track/state updates with thread-safe direct Apple Events (`AESendMessage` targeting Spotify's live PID, 1.5s timeout, 1/3/7-property two-tier polling) and **foreground-aware adaptive polling** (`1.5s` when Spotify is frontmost / `8s` in the background, with `ContinuousClock` timer-coalescing sleeps) — no background `NSAppleScript`, no `osascript` subprocesses, never accidentally launches Spotify, and automatically ignores podcasts and ads (`spotify:episode:` / `spotify:ad:`).
+- **No Spotify Developer account, OAuth, or `sp_dc` cookies** — Immune to Spotify's web-player TOTP / `color-lyrics` lockouts. Queries **LRCLIB**, **NetEase Cloud Music**, and **Kugou** concurrently with preference ordering, bilingual `tlyric` translation support, cross-script romanization/alias/subtitle matching (`Mao Buyi` ↔ `毛不易`, `Hikaru Utada` ↔ `宇多田ヒカル`), strict artist+duration guardrails, and an inline **manual lyrics search & candidate picker** in the menu bar.
+- **Ultra-low energy & native macOS overlay (~1.3 MB DMG)** — Built on a non-activating borderless `NSPanel` that floats above fullscreen apps and across all Spaces without stealing focus. Uses an **event-driven next-line transition timer** (zero 80ms polling; completely paused when hidden, paused, or past the last line), **hidden-popover zero-CPU animation gating** (all menu bar animations and spinners stop when the popover is closed), geometry-cached CoreAnimation shadows without dynamic blur, **Settings window memory reclamation** on close, and full **English & Simplified Chinese** UI localization.
 - **Smart, zero-friction interaction** — Click-through by default. Hold pure **`⌥ Option`** over/near the visible lyrics bar (or unlock from the menu bar) to drag directly from any lyric character, adjust per-track sync offset (`±0.5s`), scale font size (`A-`/`A+`), or control playback — carefully gated so normal `⌥` typing shortcuts never trigger accidental popups and Spotify-closed states stay quiet.
 - **Resilient caching & network recovery** — Distinguishes network failures from missing lyrics with one-click retry and automatic reconnect recovery (`NWPathMonitor`), backed by a 64-track in-memory LRU cache, SHA-256-keyed 500-track disk LRU cache (30d synced / 24h plain / 10m negative TTLs), and independent per-track offset storage.
 - **Hardened GitHub Releases self-updater** — Checks the official `JoyceMkm/Lyrift` repository over HTTPS with trusted-host validation, architecture-aware `.dmg` selection, fail-closed `.sha256` + optional CryptoKit Ed25519 `.dmg.sig` verification, strict `codesign --verify --deep --strict` + bundle ID checks, and atomic in-place `.app` swap with rollback safety.
@@ -46,9 +46,9 @@ Unlike Electron overlays or tools relying on fragile Spotify session cookies or 
 | Works on macOS 15.4+ without private-API hacks | Yes | Varies | Broken without trampoline | Varies |
 | Zero login, zero API keys, zero session cookies | Yes | No (`sp_dc` + TOTP) | Yes | Often requires OAuth |
 | Direct Apple Events (zero `osascript` / zero `MediaRemote`) | Yes | N/A | No | Varies |
-| Event-driven next-line timer (zero fixed polling loop) | Yes | Varies | Varies | Rare |
+| Event-driven next-line timer & adaptive coalesced polling | Yes | Varies | Varies | Rare |
 | Native `NSPanel` fullscreen click-through | Yes | Varies | Varies | Limited / focus quirks |
-| Bilingual lyrics (`LRCLIB` + `NetEase` concurrent) | Yes | Spotify-only | Varies | Varies |
+| Multi-source lyrics (`LRCLIB` + `NetEase` + `Kugou` + manual picker) | Yes | Spotify-only | Varies | Varies |
 | Distribution size | **~1.3 MB DMG** | 5–30 MB | 5–20 MB | 80–200+ MB |
 | External runtime dependencies | **Zero** | Multiple | Perl trampoline / CLI | Chromium + Node |
 
@@ -58,17 +58,18 @@ Unlike Electron overlays or tools relying on fragile Spotify session cookies or 
 
 - **Display, Localization & Styling**
   - **Bilingual UI**: Automatic **English** and **Simplified Chinese** (`en` / `zh-Hans`) localization following macOS system language preferences.
-  - **Optical Floating HUD**: Non-activating frosted glass pill (`NSVisualEffectView`) or Transparent background with depth-glide line transitions, supporting Dual-line scrolling (active line + next line or translation) and Single-line minimal modes.
+  - **Optical Floating HUD**: Non-activating frosted glass pill (`NSVisualEffectView`) with geometry-cached CoreAnimation outer shadow (zero dynamic blur passes) or Transparent background, depth-glide line transitions, Dual-line scrolling (active line + next line or translation), and Single-line minimal modes.
   - **Typography**: 5 font families (Rounded, System Default, PingFang SC, Serif, Monospaced), 4 font weights, smooth **14–60 pt** scaling with center-bottom anchoring (zero horizontal drift).
   - **Colors & Readability**: Quick color swatches + full RGB/opacity `ColorPicker` for primary and secondary/translation text; 3-level text edge treatment (**None**, **Soft Shadow**, **Crisp Outline**).
-  - **Control Center Menu Bar & Native Settings**: Control Center-style menu bar popover (animated equalizer & live progress micro-bar) paired with a 3-tab native `NSToolbar` Settings window (**Appearance / Overlay / General**) featuring a **4-wallpaper live stage preview**, **5 style presets + Restore Defaults**, **Launch at Login (`SMAppService`)**, and debounced settings persistence.
+  - **Control Center Menu Bar & Native Settings**: Control Center-style menu bar popover (animated equalizer, live progress micro-bar, and inline **manual lyrics search & candidate picker**) with **hidden-popover zero-CPU animation gating** (all `TimelineView` animations and indeterminate spinners stop completely whenever the popover is closed), paired with a 3-tab native `NSToolbar` Settings window (**Appearance / Overlay / General**) featuring a **4-wallpaper live stage preview**, **5 style presets + Restore Defaults**, **Launch at Login (`SMAppService`)**, debounced settings persistence, and **full Settings window memory reclamation** (releasing the `NSWindow` and `NSHostingController` on close while preserving window position).
 - **Spotify IPC & Playback Sync**
-  - **Direct Apple Events**: Sends thread-safe `AESendMessage` events on a dedicated background queue to Spotify's live `pid_t` with a 1.5s timeout — zero main-thread stalls, zero `osascript` spawning, and two-tier property polling (1 property when stopped, 3 on unchanged track ID, 7 on track change).
+  - **Direct Apple Events & Adaptive Polling**: Sends thread-safe `AESendMessage` events on a dedicated background queue to Spotify's live `pid_t` with a 1.5s timeout — zero main-thread stalls, zero `osascript` spawning, two-tier property polling (1 property when stopped, 3 on unchanged track ID, 7 on track change), and **foreground-aware adaptive polling** (`1.5s` when Spotify is frontmost / `8s` while playing in the background / `10s` paused / `15s` not running / `30s` permission denied) backed by `ContinuousClock` coalesced sleeps (`150ms`–`2000ms` tolerance).
   - **Podcast & Ad Filtering**: Automatically detects `spotify:episode:` and `spotify:ad:` items and skips lyrics queries cleanly.
   - **Event-Driven Line Scheduling**: Resolves exact `nextTransitionTime` via binary search and sleeps until the next lyric boundary — zero 80ms polling and zero timer wakeups when paused or hidden.
 - **Lyrics Pipeline & Resilient Cache**
-  - **Concurrent Providers**: Queries **LRCLIB** and **NetEase Cloud Music** in parallel (`withTaskGroup`), selecting `.synced > .instrumental > .plain` according to user preference (`Auto`, `NetEase First`, `LRCLIB Only`).
-  - **Accurate Matching**: Traditional/Simplified Chinese normalization, CJK/spaceless bigram Dice similarity, title cleanup (preserving `(Without You)` and duo names like `Simon & Garfunkel`), and artist + duration guardrails to block same-title wrong-song matches.
+  - **3-Provider Concurrent Lookup**: Queries **LRCLIB**, **NetEase Cloud Music**, and **Kugou** in parallel (`withTaskGroup`), selecting `.synced > .instrumental > .plain` according to user preference (`Auto`, `NetEase First`, `Kugou First`, `LRCLIB Only`).
+  - **Cross-Script Matching & Guardrails**: Traditional/Simplified Chinese normalization, script-boundary-aware romanization for cross-script CJK↔Latin artists (`Mao Buyi` ↔ `毛不易`, `Hikaru Utada` ↔ `宇多田ヒカル`), song/artist alias (`alias` / `tns`) scoring, subtitle-stripped title-variant fallback, CJK/spaceless bigram Dice similarity, and strict artist + duration guardrails (with tight `≤ 5.5s` cross-script duration matching to prevent same-title wrong-song hits).
+  - **Manual Lyrics Search & Candidate Picker**: Search across all enabled providers directly from the Menu Bar popover (or jump straight in on missing/failed lyrics), inspect duration, provider, and synced/plain badges, and pick the exact version you want — cached as user-selected (30-day TTL) and preserved across provider preference changes.
   - **Full LRC Parser**: Supports `[mm:ss.xx]`–`[mm:ss.xxxx]`, multi-timestamp expansion, inline enhanced-LRC tag stripping, `[offset:ms]`, intro credit filtering, interleaved bilingual lines, and offset-aligned `tlyric` merging.
   - **Network Retry & Auto-Recovery**: Never caches transient network/provider errors as "not found"; exposes retry UI and automatically retries when network connectivity is restored (`NWPathMonitor`).
   - **Bounded Offline Cache**: 64-track in-memory LRU + 500-track SHA-256-keyed disk LRU (`~/Library/Caches/Lyrift/lyrics`) with TTLs (**30 days** synced/instrumental, **24 hours** plain, **10 minutes** in-memory negative cache), plus independent per-track offsets (`~/Library/Application Support/Lyrift/offsets.json`).
@@ -95,14 +96,15 @@ Unlike Electron overlays or tools relying on fragile Spotify session cookies or 
 
 ```mermaid
 flowchart LR
-    Spotify["Spotify.app (Desktop)"] -->|"DistributedNotificationCenter<br/>PlaybackStateChanged"| Monitor["SpotifyPlaybackMonitor<br/>(Lock-Safe State & Generation Guard)"]
+    Spotify["Spotify.app (Desktop)"] -->|"DistributedNotificationCenter<br/>PlaybackStateChanged"| Monitor["SpotifyPlaybackMonitor<br/>(Adaptive 1.5s/8s Coalesced Poll · Lock-Safe)"]
     Spotify <-->|"Direct Apple Events (AESendMessage)<br/>Live PID · 1.5s Timeout · 1/3/7-Prop Poll"| Bridge["AppleScriptSpotifyBridge"]
     Bridge <--> Monitor
-    Monitor --> Model["AppModel (@MainActor)<br/>NWPathMonitor · Event-Driven Timer"]
-    Model --> Lyrics["LyricsService<br/>(Concurrent Lookup · Guardrails · CJK Match)"]
+    Monitor --> Model["AppModel (@MainActor)<br/>NWPathMonitor · Event-Driven Timer · Picker"]
+    Model --> Lyrics["LyricsService<br/>(3-Source Lookup · Cross-Script Match · Search)"]
     Lyrics --> Cache["LyricsCache<br/>(64 RAM LRU · 500 SHA-256 Disk LRU · TTLs)"]
     Lyrics --> LRCLIB["LRCLIB API"]
     Lyrics --> NetEase["NetEase Cloud Music"]
+    Lyrics --> Kugou["Kugou Lyrics"]
     Model --> Sync["LyricsSyncEngine<br/>(Binary Search · nextTransitionTime)"]
     Sync --> Panel["FloatingLyricsPanel<br/>(Click-through NSPanel · Smart ⌥ · en/zh-Hans)"]
     Model --> Updater["UpdateService & UpdateInstaller<br/>(Trusted HTTPS · SHA-256/Ed25519 · codesign)"]
@@ -173,7 +175,7 @@ swift test
 
 - **Zero telemetry or analytics**. Lyrift never collects usage data or credentials.
 - **Automation permission (Spotify only)**: Used strictly via direct Apple Events to read playback state/position, correct seek drift, and trigger optional play/pause/skip buttons. Lyrift targets Spotify only when its process is already running and never launches it unexpectedly.
-- **Network requests**: Connects only to `lrclib.net` and `music.163.com` (via ephemeral, cache-free sessions) to fetch lyrics, and to trusted GitHub hosts (`api.github.com`, `github.com`, `objects.githubusercontent.com`, `release-assets.githubusercontent.com`) when checking or downloading updates from `JoyceMkm/Lyrift` (auto-check can be toggled off in Settings).
+- **Network requests**: Connects only to `lrclib.net`, `music.163.com`, and `lyrics.kugou.com` (via ephemeral, cache-free sessions) to fetch or search lyrics, and to trusted GitHub hosts (`api.github.com`, `github.com`, `objects.githubusercontent.com`, `release-assets.githubusercontent.com`) when checking or downloading updates from `JoyceMkm/Lyrift` (auto-check can be toggled off in Settings).
 
 ---
 
@@ -204,11 +206,11 @@ swift test
 │   │   ├── Localization/     # Bilingual en / zh-Hans string localization (L10n)
 │   │   ├── Models/           # Track (podcast/ad filter, SHA-256 keys), PlaybackState, Settings
 │   │   ├── Parsing/          # Enhanced LRC parser, credit filter & offset-aligned tlyric merge
-│   │   ├── Providers/        # Concurrent LRCLIB + NetEase lookup & CJK/guardrail matcher
-│   │   ├── Spotify/          # DistributedNotificationCenter + direct AESendMessage bridge
+│   │   ├── Providers/        # Concurrent LRCLIB + NetEase + Kugou lookup, cross-script matcher & search
+│   │   ├── Spotify/          # DistributedNotificationCenter, adaptive 1.5s/8s polling & AESendMessage bridge
 │   │   ├── Sync/             # Binary-search resolver & event-driven nextTransitionTime
 │   │   └── Update/           # Trusted HTTPS GitHub Releases checker, SHA-256/Ed25519 & swapper
-│   └── LyriftApp/            # macOS menu bar app, event-driven NSPanel overlay & Settings UI
+│   └── LyriftApp/            # Menu bar app (manual picker, zero-idle gating), NSPanel HUD & reclaimable Settings UI
 ├── Tests/
 │   ├── LyriftCoreTests/      # Core unit tests (parser, sync, matcher, cache, Spotify, updater)
 │   └── LyriftAppTests/       # AppModel state-machine, timer, Option gating & L10n tests

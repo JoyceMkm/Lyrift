@@ -94,7 +94,8 @@ public final class AppModel {
 
             if oldValue.providerPreference != settings.providerPreference,
                let track = snapshot.track,
-               track.isMusicTrack
+               track.isMusicTrack,
+               lyricsState.document?.isUserSelected != true
             {
                 fetchLyrics(for: track, forceRefresh: true)
             }
@@ -126,6 +127,10 @@ public final class AppModel {
     public private(set) var lastCheckedReleaseURL: URL?
     public private(set) var launchAtLoginStatus: LaunchAtLoginStatus
     public private(set) var lastLaunchAtLoginError: String?
+    public private(set) var candidateSearchResults: [LyricsSearchCandidate] = []
+    public private(set) var isSearchingCandidates = false
+    public private(set) var applyingCandidateID: String?
+    public private(set) var candidateSearchError: String?
 
     public var isLaunchAtLoginEnabled: Bool {
         launchAtLoginStatus == .enabled
@@ -223,6 +228,7 @@ public final class AppModel {
     private var isStarted = false
     private var monitorTask: Task<Void, Never>?
     private var lyricsTask: Task<Void, Never>?
+    private var candidateSearchTask: Task<Void, Never>?
     private var updateTask: Task<Void, Never>?
     private var periodicUpdateTask: Task<Void, Never>?
     private var cacheCountTask: Task<Void, Never>?
@@ -231,6 +237,7 @@ public final class AppModel {
     private var hasPendingSettingsSave = false
     private var renderTimer: Timer?
     private var activeTrackKey: String?
+    private var candidateSearchGeneration: UInt64 = 0
     private var offsetRevision: UInt64 = 0
     private var hasResolvedOffsetForActiveTrack = false
     private var lastNetworkSatisfied: Bool?
@@ -309,6 +316,7 @@ public final class AppModel {
         monitorTask = nil
         lyricsTask?.cancel()
         lyricsTask = nil
+        clearCandidateSearch()
         updateTask?.cancel()
         updateTask = nil
         periodicUpdateTask?.cancel()
@@ -415,6 +423,160 @@ public final class AppModel {
             return
         }
         fetchLyrics(for: track, forceRefresh: true)
+    }
+
+    // MARK: - Manual Lyrics Search & Candidate Selection
+
+    public func defaultCandidateSearchQuery() -> String {
+        guard let track = snapshot.track else { return "" }
+        let title = track.cleanedName.trimmingCharacters(in: .whitespacesAndNewlines)
+        let artist = track.primaryArtist.trimmingCharacters(in: .whitespacesAndNewlines)
+        return [title, artist]
+            .filter { !$0.isEmpty }
+            .joined(separator: " ")
+    }
+
+    public func searchLyricsCandidates(query: String) {
+        candidateSearchTask?.cancel()
+        candidateSearchTask = nil
+        candidateSearchGeneration &+= 1
+
+        guard let track = snapshot.track, track.isMusicTrack else {
+            if !candidateSearchResults.isEmpty { candidateSearchResults = [] }
+            if isSearchingCandidates { isSearchingCandidates = false }
+            if candidateSearchError != nil { candidateSearchError = nil }
+            return
+        }
+
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            if !candidateSearchResults.isEmpty { candidateSearchResults = [] }
+            if isSearchingCandidates { isSearchingCandidates = false }
+            if candidateSearchError != nil { candidateSearchError = nil }
+            return
+        }
+
+        isSearchingCandidates = true
+        candidateSearchError = nil
+
+        let expectedTrackKey = track.cacheKey
+        let expectedGeneration = candidateSearchGeneration
+        let preference = settings.providerPreference
+
+        candidateSearchTask = Task { [weak self] in
+            guard let self else { return }
+            let outcome = await self.lyricsService.searchCandidates(
+                query: trimmed,
+                for: track,
+                preference: preference
+            )
+            guard !Task.isCancelled,
+                  self.candidateSearchGeneration == expectedGeneration,
+                  self.activeTrackKey == expectedTrackKey
+            else {
+                return
+            }
+
+            self.isSearchingCandidates = false
+            self.candidateSearchResults = outcome.candidates
+            self.candidateSearchError = outcome.errorMessage
+            self.candidateSearchTask = nil
+        }
+    }
+
+    public func applyLyricsCandidate(_ candidate: LyricsSearchCandidate) async -> Bool {
+        guard let track = snapshot.track, track.isMusicTrack else {
+            return false
+        }
+        guard applyingCandidateID == nil else {
+            return false
+        }
+
+        let expectedTrackKey = track.cacheKey
+        let expectedGeneration = candidateSearchGeneration
+        let capturedOffsetRevision = offsetRevision
+        let shouldLoadSavedOffset = !hasResolvedOffsetForActiveTrack
+
+        applyingCandidateID = candidate.id
+        candidateSearchError = nil
+
+        // Cancel any in-flight automatic lyrics fetch so it cannot overwrite the user's choice.
+        lyricsTask?.cancel()
+        lyricsTask = nil
+
+        do {
+            let loadedOffset: TimeInterval?
+            let document: LyricsDocument
+
+            if shouldLoadSavedOffset {
+                async let savedOffset = lyricsService.loadUserOffset(for: track)
+                async let selectedDoc = lyricsService.selectCandidate(candidate, for: track)
+                let (offset, selected) = try await (savedOffset, selectedDoc)
+                loadedOffset = offset
+                document = selected
+            } else {
+                loadedOffset = nil
+                document = try await lyricsService.selectCandidate(candidate, for: track)
+            }
+
+            guard !Task.isCancelled,
+                  activeTrackKey == expectedTrackKey,
+                  candidateSearchGeneration == expectedGeneration
+            else {
+                if applyingCandidateID == candidate.id {
+                    applyingCandidateID = nil
+                }
+                return false
+            }
+
+            if let loadedOffset, offsetRevision == capturedOffsetRevision {
+                userOffset = loadedOffset
+                hasResolvedOffsetForActiveTrack = true
+            }
+
+            applyingCandidateID = nil
+            lyricsState = .loaded(document, fromCache: false)
+            recomputeCurrentFrame(force: true)
+            await refreshCacheCount()
+            return true
+        } catch {
+            if applyingCandidateID == candidate.id {
+                applyingCandidateID = nil
+            }
+            if error is CancellationError || Task.isCancelled {
+                return false
+            }
+            guard activeTrackKey == expectedTrackKey,
+                  candidateSearchGeneration == expectedGeneration
+            else {
+                return false
+            }
+
+            Self.logger.error(
+                "Failed to apply lyrics candidate '\(candidate.id, privacy: .public)': \(error.localizedDescription, privacy: .public)"
+            )
+            let message = error.localizedDescription.trimmingCharacters(in: .whitespacesAndNewlines)
+            candidateSearchError = message.isEmpty ? L10n.LyricsPicker.applyError : message
+            return false
+        }
+    }
+
+    public func clearCandidateSearch() {
+        candidateSearchTask?.cancel()
+        candidateSearchTask = nil
+        candidateSearchGeneration &+= 1
+        if !candidateSearchResults.isEmpty {
+            candidateSearchResults = []
+        }
+        if isSearchingCandidates {
+            isSearchingCandidates = false
+        }
+        if applyingCandidateID != nil {
+            applyingCandidateID = nil
+        }
+        if candidateSearchError != nil {
+            candidateSearchError = nil
+        }
     }
 
     public func adjustOffset(by delta: TimeInterval) {
@@ -676,6 +838,7 @@ public final class AppModel {
                 let newKey = track.cacheKey
                 if newKey != previousTrackKey {
                     activeTrackKey = newKey
+                    clearCandidateSearch()
                     currentFrame = .empty
                     userOffset = 0
                     offsetRevision &+= 1
@@ -694,6 +857,7 @@ public final class AppModel {
                 }
             } else {
                 activeTrackKey = nil
+                clearCandidateSearch()
                 lyricsTask?.cancel()
                 lyricsTask = nil
                 lyricsState = .idle

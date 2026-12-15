@@ -159,6 +159,8 @@ private final class StubLyricsProvider: LyricsProvider, Sendable {
     let id: LyricsProviderID
     private let lock = OSAllocatedUnfairLock(initialState: 0)
     private let handlerLock: OSAllocatedUnfairLock<@Sendable (Track) async throws -> LyricsDocument?>
+    private let searchHandlerLock: OSAllocatedUnfairLock<@Sendable (String, Track) async throws -> [LyricsSearchCandidate]>
+    private let fetchCandidateHandlerLock: OSAllocatedUnfairLock<@Sendable (LyricsSearchCandidate, Track) async throws -> LyricsDocument?>
 
     var callCount: Int {
         lock.withLock { $0 }
@@ -166,10 +168,14 @@ private final class StubLyricsProvider: LyricsProvider, Sendable {
 
     init(
         id: LyricsProviderID,
-        handler: @escaping @Sendable (Track) async throws -> LyricsDocument?
+        handler: @escaping @Sendable (Track) async throws -> LyricsDocument?,
+        searchHandler: @escaping @Sendable (String, Track) async throws -> [LyricsSearchCandidate] = { _, _ in [] },
+        fetchCandidateHandler: @escaping @Sendable (LyricsSearchCandidate, Track) async throws -> LyricsDocument? = { _, _ in nil }
     ) {
         self.id = id
         self.handlerLock = OSAllocatedUnfairLock(initialState: handler)
+        self.searchHandlerLock = OSAllocatedUnfairLock(initialState: searchHandler)
+        self.fetchCandidateHandlerLock = OSAllocatedUnfairLock(initialState: fetchCandidateHandler)
     }
 
     func setHandler(_ handler: @escaping @Sendable (Track) async throws -> LyricsDocument?) {
@@ -180,6 +186,16 @@ private final class StubLyricsProvider: LyricsProvider, Sendable {
         lock.withLock { $0 += 1 }
         let handler = handlerLock.withLock { $0 }
         return try await handler(track)
+    }
+
+    func searchCandidates(query: String, for track: Track) async throws -> [LyricsSearchCandidate] {
+        let handler = searchHandlerLock.withLock { $0 }
+        return try await handler(query, track)
+    }
+
+    func fetchCandidate(_ candidate: LyricsSearchCandidate, for track: Track) async throws -> LyricsDocument? {
+        let handler = fetchCandidateHandlerLock.withLock { $0 }
+        return try await handler(candidate, track)
     }
 }
 
@@ -1075,12 +1091,15 @@ final class AppModelTests: XCTestCase {
             values += LyricsStylePreset.allCases.map(\.title)
             values += LyricsStylePreset.allCases.map(\.subtitle)
             values.append(LyricsProviderID.netease.displayName)
+            values.append(LyricsProviderID.kugou.displayName)
+            values.append(L10n.Providers.kugou)
 
             values.append(SpotifyBridgeError.notRunning.localizedDescription)
             values.append(SpotifyBridgeError.automationPermissionDenied.localizedDescription)
             values.append(SpotifyBridgeError.scriptExecutionFailed("x").localizedDescription)
             values.append(LyricsProviderError.apiError(provider: .netease, code: 400, message: "bad").localizedDescription)
             values.append(LyricsProviderError.invalidResponse(provider: .lrclib).localizedDescription)
+            values.append(LyricsProviderError.invalidResponse(provider: .kugou).localizedDescription)
             values.append(UpdateError.missingDownloadAsset.localizedDescription)
             values.append(UpdateError.missingChecksumAsset.localizedDescription)
             values.append(UpdateError.checksumMismatch(expected: "a", actual: "b").localizedDescription)
@@ -1134,8 +1153,22 @@ final class AppModelTests: XCTestCase {
                 L10n.Settings.offsetsPreservedNote,
                 L10n.Settings.sectionAboutUpdate,
                 L10n.Settings.checkNow,
+                L10n.Settings.providerAuto,
+                L10n.Settings.providerKugouFirst,
                 L10n.Settings.cachedTrackCount(3),
-                L10n.Settings.autoCheckUpdates
+                L10n.Settings.autoCheckUpdates,
+                L10n.LyricsPicker.buttonHelp,
+                L10n.LyricsPicker.title,
+                L10n.LyricsPicker.searchPlaceholder,
+                L10n.LyricsPicker.searchButton,
+                L10n.LyricsPicker.searching,
+                L10n.LyricsPicker.noResults,
+                L10n.LyricsPicker.syncedBadge,
+                L10n.LyricsPicker.plainBadge,
+                L10n.LyricsPicker.instrumentalBadge,
+                L10n.LyricsPicker.currentBadge,
+                L10n.LyricsPicker.close,
+                L10n.LyricsPicker.applyError
             ]
             return values
         }
@@ -1279,5 +1312,316 @@ final class AppModelTests: XCTestCase {
         XCTAssertEqual(PlaybackProgressMicroBar.formatTime(9), "0:09")
         XCTAssertEqual(PlaybackProgressMicroBar.formatTime(65.8), "1:05")
         XCTAssertEqual(PlaybackProgressMicroBar.formatTime(3661), "1:01:01")
+    }
+
+    // MARK: - 11. Manual Lyrics Candidate Search & Selection
+
+    func testManualCandidateSearchReturnsMultiProviderResultsAndClearsOnTrackChange() async {
+        let bridge = MockSpotifyBridge()
+        let track1 = Track(
+            id: "spotify:track:picker1",
+            name: "Starlight (2024 Remaster)",
+            artist: "Primary Artist, Featured Guest",
+            duration: 210
+        )
+        let track2 = Track(
+            id: "spotify:track:picker2",
+            name: "Another Track",
+            artist: "Second Artist",
+            duration: 185
+        )
+
+        let staleSearchStarted = AsyncGate()
+        let releaseStaleSearch = AsyncGate()
+        let shouldGateSearch = OSAllocatedUnfairLock(initialState: false)
+
+        let lrclibCandidate = LyricsSearchCandidate(
+            id: "lrclib:101",
+            provider: .lrclib,
+            title: "Starlight",
+            artist: "Primary Artist",
+            duration: 210,
+            hasSyncedLyrics: true,
+            score: 0.92,
+            payload: .lrclib(
+                LRCLIBRecord(
+                    id: 101,
+                    trackName: "Starlight",
+                    artistName: "Primary Artist",
+                    albumName: nil,
+                    duration: 210,
+                    instrumental: false,
+                    plainLyrics: "Starlight",
+                    syncedLyrics: "[00:05.00]Starlight"
+                )
+            )
+        )
+        let neteaseCandidate = LyricsSearchCandidate(
+            id: "netease:202",
+            provider: .netease,
+            title: "Starlight",
+            artist: "Primary Artist",
+            duration: 211,
+            hasSyncedLyrics: nil,
+            score: 0.85,
+            payload: .netease(songID: 202)
+        )
+        let kugouCandidate = LyricsSearchCandidate(
+            id: "kugou:303:key303",
+            provider: .kugou,
+            title: "Starlight",
+            artist: "Primary Artist",
+            duration: 209,
+            hasSyncedLyrics: true,
+            score: 0.89,
+            payload: .kugou(id: "303", accesskey: "key303")
+        )
+
+        let lrclibProvider = StubLyricsProvider(
+            id: .lrclib,
+            handler: { _ in nil },
+            searchHandler: { query, _ in
+                if shouldGateSearch.withLock({ $0 }) {
+                    staleSearchStarted.open()
+                    await releaseStaleSearch.wait()
+                }
+                return query.contains("Starlight") ? [lrclibCandidate] : []
+            }
+        )
+        let neteaseProvider = StubLyricsProvider(
+            id: .netease,
+            handler: { _ in nil },
+            searchHandler: { query, _ in
+                query.contains("Starlight") ? [neteaseCandidate] : []
+            }
+        )
+        let kugouProvider = StubLyricsProvider(
+            id: .kugou,
+            handler: { _ in nil },
+            searchHandler: { query, _ in
+                query.contains("Starlight") ? [kugouCandidate] : []
+            }
+        )
+
+        let lyricsService = LyricsService(
+            providers: [lrclibProvider, neteaseProvider, kugouProvider],
+            cache: makeLyricsCache()
+        )
+        let monitor = SpotifyPlaybackMonitor(bridge: bridge)
+        bridge.setSnapshot(
+            PlaybackSnapshot(status: .playing, track: track1, position: 12, isSpotifyRunning: true)
+        )
+
+        let model = AppModel(
+            monitor: monitor,
+            lyricsService: lyricsService,
+            networkMonitor: MockNetworkMonitor(),
+            userDefaults: makeIsolatedDefaults(),
+            initialUpdateCheckDelayNanoseconds: 3_600_000_000_000
+        )
+        model.settings.autoCheckUpdates = false
+        model.start()
+        defer {
+            releaseStaleSearch.open()
+            model.stop()
+        }
+
+        let gotTrack1 = await waitUntil { model.snapshot.track?.id == track1.id }
+        XCTAssertTrue(gotTrack1)
+
+        // Default query trims cleanedName + primaryArtist.
+        XCTAssertEqual(model.defaultCandidateSearchQuery(), "Starlight Primary Artist")
+
+        // Search aggregates candidates across LRCLIB, NetEase, and Kugou.
+        model.searchLyricsCandidates(query: model.defaultCandidateSearchQuery())
+        let gotCandidates = await waitUntil {
+            !model.isSearchingCandidates && model.candidateSearchResults.count == 3
+        }
+        XCTAssertTrue(gotCandidates)
+        XCTAssertNil(model.candidateSearchError)
+        XCTAssertEqual(
+            Set(model.candidateSearchResults.map(\.provider)),
+            Set([.lrclib, .netease, .kugou])
+        )
+
+        // Start an in-flight search on track1, then switch to track2 before it completes.
+        shouldGateSearch.withLock { $0 = true }
+        model.searchLyricsCandidates(query: "Starlight")
+        await staleSearchStarted.wait()
+        XCTAssertTrue(model.isSearchingCandidates)
+
+        bridge.setSnapshot(
+            PlaybackSnapshot(status: .playing, track: track2, position: 5, isSpotifyRunning: true)
+        )
+        monitor.refreshNow()
+
+        let switchedToTrack2 = await waitUntil { model.snapshot.track?.id == track2.id }
+        XCTAssertTrue(switchedToTrack2)
+        XCTAssertTrue(model.candidateSearchResults.isEmpty, "Track switch must clear candidate search results")
+        XCTAssertFalse(model.isSearchingCandidates, "Track switch must cancel in-flight candidate search")
+        XCTAssertNil(model.candidateSearchError)
+
+        // Releasing the stale track1 search must NOT repopulate results for track2.
+        releaseStaleSearch.open()
+        try? await Task.sleep(nanoseconds: 60_000_000)
+        XCTAssertTrue(model.candidateSearchResults.isEmpty, "Stale candidate response from previous track must be ignored")
+        XCTAssertFalse(model.isSearchingCandidates)
+    }
+
+    func testApplyLyricsCandidateMarksUserSelectedPersistsAcrossPreferenceChangesAndArmsTimer() async {
+        let bridge = MockSpotifyBridge()
+        let track1 = Track(id: "spotify:track:apply1", name: "Picked Song", artist: "Artist", duration: 180)
+        let track2 = Track(id: "spotify:track:apply2", name: "Other Song", artist: "Other", duration: 180)
+
+        let autoLRCLIBDoc = LyricsDocument(
+            trackID: track1.id,
+            trackName: track1.name,
+            artistName: track1.artist,
+            provider: .lrclib,
+            kind: .plain,
+            lines: [],
+            plainText: "Plain auto lyrics"
+        )
+        let pickedKugouDoc = LyricsDocument(
+            trackID: track1.id,
+            trackName: track1.name,
+            artistName: track1.artist,
+            provider: .kugou,
+            kind: .synced,
+            lines: [
+                LyricLine(time: 10.0, text: "Manual line one"),
+                LyricLine(time: 10.09, text: "Manual line two"),
+                LyricLine(time: 30.0, text: "Manual final line")
+            ]
+        )
+
+        let failingNetEaseCandidate = LyricsSearchCandidate(
+            id: "netease:999",
+            provider: .netease,
+            title: track1.name,
+            artist: track1.artist,
+            duration: track1.duration,
+            hasSyncedLyrics: nil,
+            score: 0.7,
+            payload: .netease(songID: 999)
+        )
+        let kugouCandidate = LyricsSearchCandidate(
+            id: "kugou:777:acc777",
+            provider: .kugou,
+            title: track1.name,
+            artist: track1.artist,
+            duration: track1.duration,
+            hasSyncedLyrics: true,
+            score: 0.95,
+            payload: .kugou(id: "777", accesskey: "acc777")
+        )
+
+        let lrclibProvider = StubLyricsProvider(
+            id: .lrclib,
+            handler: { track in
+                track.id == track1.id ? autoLRCLIBDoc : nil
+            }
+        )
+        let neteaseProvider = StubLyricsProvider(
+            id: .netease,
+            handler: { _ in nil },
+            fetchCandidateHandler: { _, _ in
+                throw LyricsProviderError.httpError(provider: .netease, statusCode: 503)
+            }
+        )
+        let kugouProvider = StubLyricsProvider(
+            id: .kugou,
+            handler: { _ in nil },
+            fetchCandidateHandler: { candidate, _ in
+                candidate.id == kugouCandidate.id ? pickedKugouDoc : nil
+            }
+        )
+
+        let lyricsService = LyricsService(
+            providers: [lrclibProvider, neteaseProvider, kugouProvider],
+            cache: makeLyricsCache()
+        )
+        let monitor = SpotifyPlaybackMonitor(bridge: bridge)
+        bridge.setSnapshot(
+            PlaybackSnapshot(status: .playing, track: track1, position: 10.0, capturedAt: Date(), isSpotifyRunning: true)
+        )
+
+        let model = AppModel(
+            monitor: monitor,
+            lyricsService: lyricsService,
+            networkMonitor: MockNetworkMonitor(),
+            userDefaults: makeIsolatedDefaults(),
+            initialUpdateCheckDelayNanoseconds: 3_600_000_000_000
+        )
+        model.settings.autoCheckUpdates = false
+        model.start()
+        defer { model.stop() }
+
+        let initialLoaded = await waitUntil { model.lyricsState == .loaded(autoLRCLIBDoc, fromCache: false) }
+        XCTAssertTrue(initialLoaded)
+        XCTAssertFalse(model.isRenderTimerScheduled, "Plain lyrics should not schedule a transition timer")
+
+        // 1. Failing candidate surfaces an error cleanly without corrupting current lyricsState.
+        let failedApply = await model.applyLyricsCandidate(failingNetEaseCandidate)
+        XCTAssertFalse(failedApply)
+        XCTAssertNil(model.applyingCandidateID)
+        XCTAssertNotNil(model.candidateSearchError)
+        XCTAssertEqual(model.lyricsState, .loaded(autoLRCLIBDoc, fromCache: false))
+
+        // 2. Selecting synced Kugou candidate sets .loaded with isUserSelected == true and arms event-driven timer.
+        bridge.setSnapshot(
+            PlaybackSnapshot(status: .playing, track: track1, position: 10.0, capturedAt: Date(), isSpotifyRunning: true)
+        )
+        monitor.refreshNow()
+        let syncedSnapshot = await waitUntil { model.snapshot.position >= 10.0 }
+        XCTAssertTrue(syncedSnapshot)
+
+        let applied = await model.applyLyricsCandidate(kugouCandidate)
+        XCTAssertTrue(applied)
+        XCTAssertNil(model.applyingCandidateID)
+        XCTAssertNil(model.candidateSearchError)
+        guard case let .loaded(appliedDoc, fromCache) = model.lyricsState else {
+            return XCTFail("Expected .loaded after applyLyricsCandidate")
+        }
+        XCTAssertFalse(fromCache)
+        XCTAssertEqual(appliedDoc.provider, .kugou)
+        XCTAssertTrue(appliedDoc.isUserSelected)
+        XCTAssertGreaterThanOrEqual(model.cachedTrackCount, 1)
+
+        // Event-driven timer should fire automatically from line 0 -> line 1 and arm long delay to line 2 (30.0s).
+        let reachedLine1 = await waitUntil { model.currentFrame.currentIndex == 1 }
+        XCTAssertTrue(reachedLine1, "Event-driven timer must advance lines after applying synced candidate")
+        XCTAssertEqual(model.currentFrame.currentLine?.text, "Manual line two")
+        XCTAssertTrue(model.isRenderTimerScheduled)
+        XCTAssertGreaterThan(model.scheduledRenderTimerInterval ?? 0, 5.0)
+
+        // 3. Changing settings.providerPreference to .lrclibOnly preserves the user-selected Kugou lyrics both now
+        //    and when switching away and returning to the track from cache.
+        model.settings.providerPreference = .lrclibOnly
+        try? await Task.sleep(nanoseconds: 50_000_000)
+        XCTAssertEqual(model.lyricsState.document?.provider, .kugou)
+        XCTAssertEqual(model.lyricsState.document?.isUserSelected, true)
+
+        bridge.setSnapshot(
+            PlaybackSnapshot(status: .playing, track: track2, position: 5.0, capturedAt: Date(), isSpotifyRunning: true)
+        )
+        monitor.refreshNow()
+        let switchedAway = await waitUntil { model.snapshot.track?.id == track2.id }
+        XCTAssertTrue(switchedAway)
+
+        bridge.setSnapshot(
+            PlaybackSnapshot(status: .playing, track: track1, position: 12.0, capturedAt: Date(), isSpotifyRunning: true)
+        )
+        monitor.refreshNow()
+        let restoredFromCache = await waitUntil {
+            if case let .loaded(doc, cached) = model.lyricsState {
+                return cached && doc.provider == .kugou && doc.isUserSelected
+            }
+            return false
+        }
+        XCTAssertTrue(
+            restoredFromCache,
+            "User-selected candidate must persist in cache even after changing settings.providerPreference"
+        )
     }
 }
