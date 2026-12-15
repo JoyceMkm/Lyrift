@@ -338,24 +338,58 @@ final class SpotifyMonitorTests: XCTestCase {
         distributedCenter: NotificationCenter = NotificationCenter(),
         workspaceCenter: NotificationCenter = NotificationCenter(),
         pollIntervalNs: UInt64 = 25_000_000,
-        confirmDelayNs: UInt64 = 15_000_000
+        confirmDelayNs: UInt64 = 15_000_000,
+        boostDuration: TimeInterval = 6.0,
+        initialIsSpotifyFrontmost: @escaping @Sendable () -> Bool = { false }
     ) -> SpotifyPlaybackMonitor {
-        SpotifyPlaybackMonitor(
+        let schedule = SpotifyPlaybackMonitor.PollSchedule(
+            intervalNanoseconds: pollIntervalNs,
+            toleranceNanoseconds: 0
+        )
+        return SpotifyPlaybackMonitor(
             bridge: bridge,
             distributedCenter: distributedCenter,
             workspaceCenter: workspaceCenter,
             pollIntervals: .init(
-                permissionDenied: pollIntervalNs,
-                notRunning: pollIntervalNs,
-                playing: pollIntervalNs,
-                pausedOrStopped: pollIntervalNs
+                permissionDenied: schedule,
+                notRunning: schedule,
+                playingActive: schedule,
+                playingBackground: schedule,
+                pausedOrStopped: schedule
             ),
+            boostDuration: boostDuration,
             quickConfirmDelayNanoseconds: confirmDelayNs,
             notificationConfirmDelayNanoseconds: confirmDelayNs,
             launchConfirmDelayNanoseconds: confirmDelayNs,
             workspaceSpotifyMatcher: { notification in
                 (notification.userInfo?["bundleID"] as? String) == AppleScriptSpotifyBridge.spotifyBundleIdentifier
-            }
+            },
+            initialIsSpotifyFrontmost: initialIsSpotifyFrontmost
+        )
+    }
+
+    private func makeAdaptiveMonitor(
+        bridge: MockSpotifyBridge,
+        distributedCenter: NotificationCenter = NotificationCenter(),
+        workspaceCenter: NotificationCenter = NotificationCenter(),
+        pollIntervals: SpotifyPlaybackMonitor.PollIntervals,
+        boostDuration: TimeInterval = 0.18,
+        confirmDelayNs: UInt64 = 15_000_000,
+        initialIsSpotifyFrontmost: @escaping @Sendable () -> Bool = { false }
+    ) -> SpotifyPlaybackMonitor {
+        SpotifyPlaybackMonitor(
+            bridge: bridge,
+            distributedCenter: distributedCenter,
+            workspaceCenter: workspaceCenter,
+            pollIntervals: pollIntervals,
+            boostDuration: boostDuration,
+            quickConfirmDelayNanoseconds: confirmDelayNs,
+            notificationConfirmDelayNanoseconds: confirmDelayNs,
+            launchConfirmDelayNanoseconds: confirmDelayNs,
+            workspaceSpotifyMatcher: { notification in
+                (notification.userInfo?["bundleID"] as? String) == AppleScriptSpotifyBridge.spotifyBundleIdentifier
+            },
+            initialIsSpotifyFrontmost: initialIsSpotifyFrontmost
         )
     }
 
@@ -889,6 +923,328 @@ final class SpotifyMonitorTests: XCTestCase {
         let got2 = await collector2.waitUntil { events, _ in events.contains(.snapshot(updated)) }
         XCTAssertTrue(got2, "New stream must remain active and receive snapshots despite old stream termination")
         XCTAssertFalse(collector2.isFinished)
+    }
+
+    func testDefaultPollIntervalsAndCoalescingTolerances() {
+        let defaults = SpotifyPlaybackMonitor.PollIntervals.default
+
+        XCTAssertEqual(defaults.playingActive.intervalNanoseconds, 1_500_000_000)
+        XCTAssertEqual(defaults.playingActive.toleranceNanoseconds, 150_000_000)
+
+        XCTAssertEqual(defaults.playingBackground.intervalNanoseconds, 8_000_000_000)
+        XCTAssertEqual(defaults.playingBackground.toleranceNanoseconds, 500_000_000)
+
+        XCTAssertEqual(defaults.pausedOrStopped.intervalNanoseconds, 10_000_000_000)
+        XCTAssertEqual(defaults.pausedOrStopped.toleranceNanoseconds, 1_000_000_000)
+
+        XCTAssertEqual(defaults.notRunning.intervalNanoseconds, 15_000_000_000)
+        XCTAssertEqual(defaults.notRunning.toleranceNanoseconds, 1_500_000_000)
+
+        XCTAssertEqual(defaults.permissionDenied.intervalNanoseconds, 30_000_000_000)
+        XCTAssertEqual(defaults.permissionDenied.toleranceNanoseconds, 2_000_000_000)
+    }
+
+    func testBackgroundPlayingUsesSlowerIntervalThanFrontmostPlaying() async {
+        let intervals = SpotifyPlaybackMonitor.PollIntervals(
+            permissionDenied: .init(intervalNanoseconds: 2_500_000_000),
+            notRunning: .init(intervalNanoseconds: 2_500_000_000),
+            playingActive: .init(intervalNanoseconds: 25_000_000),
+            playingBackground: .init(intervalNanoseconds: 2_500_000_000),
+            pausedOrStopped: .init(intervalNanoseconds: 2_500_000_000)
+        )
+        let track = makeTrack()
+
+        // 1. Background playback: uses slow playingBackground interval.
+        let backgroundBridge = MockSpotifyBridge()
+        let bgSnapshot = PlaybackSnapshot(status: .playing, track: track, position: 10.0, isSpotifyRunning: true)
+        backgroundBridge.setSnapshot(bgSnapshot)
+
+        let bgMonitor = makeAdaptiveMonitor(
+            bridge: backgroundBridge,
+            pollIntervals: intervals,
+            initialIsSpotifyFrontmost: { false }
+        )
+        let bgCollector = EventCollector()
+        let bgConsumer = bgCollector.start(consuming: bgMonitor.events())
+        defer {
+            bgMonitor.stop()
+            bgConsumer.cancel()
+        }
+
+        let gotBgInitial = await bgCollector.waitUntil { events, _ in events.contains(.snapshot(bgSnapshot)) }
+        XCTAssertTrue(gotBgInitial)
+
+        let enteredBgSleep = await waitForCondition {
+            bgMonitor.activeSleepSchedule == intervals.playingBackground
+        }
+        XCTAssertTrue(enteredBgSleep, "Background playback must enter playingBackground sleep schedule")
+        XCTAssertEqual(bgMonitor.currentPollSchedule(), intervals.playingBackground)
+
+        let bgCountAfterInitial = backgroundBridge.fetchCount
+        try? await Task.sleep(nanoseconds: 200_000_000)
+        XCTAssertEqual(
+            backgroundBridge.fetchCount,
+            bgCountAfterInitial,
+            "Background playback must not poll at active frequency"
+        )
+
+        // 2. Frontmost playback: uses snappy playingActive interval.
+        let frontmostBridge = MockSpotifyBridge()
+        let fgSnapshot = PlaybackSnapshot(status: .playing, track: track, position: 10.0, isSpotifyRunning: true)
+        frontmostBridge.setSnapshot(fgSnapshot)
+
+        let fgMonitor = makeAdaptiveMonitor(
+            bridge: frontmostBridge,
+            pollIntervals: intervals,
+            initialIsSpotifyFrontmost: { true }
+        )
+        let fgCollector = EventCollector()
+        let fgConsumer = fgCollector.start(consuming: fgMonitor.events())
+        defer {
+            fgMonitor.stop()
+            fgConsumer.cancel()
+        }
+
+        let gotFgInitial = await fgCollector.waitUntil { events, _ in events.contains(.snapshot(fgSnapshot)) }
+        XCTAssertTrue(gotFgInitial)
+        XCTAssertEqual(fgMonitor.currentPollSchedule(), intervals.playingActive)
+
+        let polledActively = await waitForCondition(timeoutSeconds: 2.0) {
+            frontmostBridge.fetchCount >= 4
+        }
+        XCTAssertTrue(polledActively, "Frontmost playback must poll repeatedly at playingActive interval")
+    }
+
+    func testActivatingAndDeactivatingSpotifyAdaptsIntervalAndTriggersConfirmation() async {
+        let intervals = SpotifyPlaybackMonitor.PollIntervals(
+            permissionDenied: .init(intervalNanoseconds: 2_500_000_000),
+            notRunning: .init(intervalNanoseconds: 2_500_000_000),
+            playingActive: .init(intervalNanoseconds: 30_000_000),
+            playingBackground: .init(intervalNanoseconds: 2_500_000_000),
+            pausedOrStopped: .init(intervalNanoseconds: 2_500_000_000)
+        )
+
+        let bridge = MockSpotifyBridge()
+        let workspaceCenter = NotificationCenter()
+        let track = makeTrack()
+        let initial = PlaybackSnapshot(status: .playing, track: track, position: 10.0, isSpotifyRunning: true)
+        bridge.setSnapshot(initial)
+
+        let monitor = makeAdaptiveMonitor(
+            bridge: bridge,
+            workspaceCenter: workspaceCenter,
+            pollIntervals: intervals,
+            boostDuration: 0.18,
+            confirmDelayNs: 15_000_000,
+            initialIsSpotifyFrontmost: { false }
+        )
+        let collector = EventCollector()
+        let consumer = collector.start(consuming: monitor.events())
+        defer {
+            monitor.stop()
+            consumer.cancel()
+        }
+
+        let gotInitial = await collector.waitUntil { events, _ in events.contains(.snapshot(initial)) }
+        XCTAssertTrue(gotInitial)
+
+        let inBackgroundSleep = await waitForCondition {
+            monitor.activeSleepSchedule == intervals.playingBackground
+        }
+        XCTAssertTrue(inBackgroundSleep)
+
+        // Switching between unrelated apps while Spotify stays in background must NOT wake or poll.
+        let countBeforeUnrelated = bridge.fetchCount
+        workspaceCenter.post(
+            name: NSWorkspace.didActivateApplicationNotification,
+            object: nil,
+            userInfo: ["bundleID": "com.apple.Safari"]
+        )
+        try? await Task.sleep(nanoseconds: 100_000_000)
+        XCTAssertEqual(bridge.fetchCount, countBeforeUnrelated)
+        XCTAssertEqual(monitor.activeSleepSchedule, intervals.playingBackground)
+
+        // 1. Activate Spotify: switches immediately to playingActive and triggers confirmation poll.
+        let afterActivate = PlaybackSnapshot(status: .playing, track: track, position: 60.0, isSpotifyRunning: true)
+        bridge.setSnapshot(afterActivate)
+
+        workspaceCenter.post(
+            name: NSWorkspace.didActivateApplicationNotification,
+            object: nil,
+            userInfo: ["bundleID": AppleScriptSpotifyBridge.spotifyBundleIdentifier]
+        )
+
+        XCTAssertEqual(monitor.currentPollSchedule(), intervals.playingActive)
+
+        let gotActivateConfirm = await collector.waitUntil { events, _ in
+            events.contains(.snapshot(afterActivate))
+        }
+        XCTAssertTrue(gotActivateConfirm, "Activating Spotify while playing must trigger a confirmation poll")
+
+        let countAfterActivateConfirm = bridge.fetchCount
+        let keptPollingActively = await waitForCondition(timeoutSeconds: 2.0) {
+            bridge.fetchCount >= countAfterActivateConfirm + 2
+        }
+        XCTAssertTrue(keptPollingActively, "Activating Spotify must wake the background sleep and poll at playingActive")
+
+        // 2. Deactivate Spotify (e.g. user scrubbed right before Cmd-Tabbing away):
+        // triggers a confirmation poll, keeps boost briefly, then drops back to playingBackground.
+        let scrubbedBeforeCmdTab = PlaybackSnapshot(status: .playing, track: track, position: 135.0, isSpotifyRunning: true)
+        bridge.setSnapshot(scrubbedBeforeCmdTab)
+
+        workspaceCenter.post(
+            name: NSWorkspace.didActivateApplicationNotification,
+            object: nil,
+            userInfo: ["bundleID": "com.apple.Terminal"]
+        )
+
+        XCTAssertEqual(monitor.currentPollSchedule(), intervals.playingActive)
+
+        let gotDeactivateConfirm = await collector.waitUntil { events, _ in
+            events.contains(.snapshot(scrubbedBeforeCmdTab))
+        }
+        XCTAssertTrue(gotDeactivateConfirm, "Deactivating Spotify while playing must trigger a confirmation poll")
+
+        // Wait for the boost window to expire and the poll loop to enter playingBackground sleep.
+        let droppedToBackground = await waitForCondition(timeoutSeconds: 2.0) {
+            monitor.currentPollSchedule() == intervals.playingBackground
+                && monitor.activeSleepSchedule == intervals.playingBackground
+        }
+        XCTAssertTrue(droppedToBackground, "Polling must drop back to playingBackground once boost expires")
+
+        let countInBackground = bridge.fetchCount
+        try? await Task.sleep(nanoseconds: 200_000_000)
+        XCTAssertEqual(
+            bridge.fetchCount,
+            countInBackground,
+            "After dropping back to playingBackground, monitor must stay on the slow background interval"
+        )
+    }
+
+    func testDistributedNotificationAndControlCommandsBoostBackgroundPolling() async throws {
+        let intervals = SpotifyPlaybackMonitor.PollIntervals(
+            permissionDenied: .init(intervalNanoseconds: 2_500_000_000),
+            notRunning: .init(intervalNanoseconds: 2_500_000_000),
+            playingActive: .init(intervalNanoseconds: 30_000_000),
+            playingBackground: .init(intervalNanoseconds: 2_500_000_000),
+            pausedOrStopped: .init(intervalNanoseconds: 2_500_000_000)
+        )
+
+        let bridge = MockSpotifyBridge()
+        let distCenter = NotificationCenter()
+        let track = makeTrack(id: "spotify:track:boost1", name: "Track 1")
+        let paused = PlaybackSnapshot(status: .paused, track: track, position: 15.0, isSpotifyRunning: true)
+        bridge.setSnapshot(paused)
+
+        let monitor = makeAdaptiveMonitor(
+            bridge: bridge,
+            distributedCenter: distCenter,
+            pollIntervals: intervals,
+            boostDuration: 0.18,
+            confirmDelayNs: 15_000_000,
+            initialIsSpotifyFrontmost: { false }
+        )
+        let collector = EventCollector()
+        let consumer = collector.start(consuming: monitor.events())
+        defer {
+            monitor.stop()
+            consumer.cancel()
+        }
+
+        let gotPaused = await collector.waitUntil { events, _ in events.contains(.snapshot(paused)) }
+        XCTAssertTrue(gotPaused)
+        let inPausedSleep = await waitForCondition { monitor.activeSleepSchedule == intervals.pausedOrStopped }
+        XCTAssertTrue(inPausedSleep)
+
+        // 1. Playback notification while in background wakes paused sleep into playingActive boost, then drops to background.
+        let playingTrack = makeTrack(id: "spotify:track:boost2", name: "Track 2")
+        let playing = PlaybackSnapshot(status: .playing, track: playingTrack, position: 1.0, isSpotifyRunning: true)
+        bridge.setSnapshot(playing)
+
+        distCenter.post(
+            name: SpotifyPlaybackMonitor.playbackStateNotification,
+            object: nil,
+            userInfo: [
+                "Player State": "Playing",
+                "Track ID": playingTrack.id,
+                "Name": playingTrack.name,
+                "Artist": playingTrack.artist,
+                "Album": playingTrack.album,
+                "Duration": NSNumber(value: 200_000),
+                "Playback Position": NSNumber(value: 1.0)
+            ]
+        )
+
+        XCTAssertEqual(monitor.currentPollSchedule(), intervals.playingActive)
+        let wokeToActive = await waitForCondition(timeoutSeconds: 2.0) {
+            monitor.activeSleepSchedule == intervals.playingActive
+        }
+        XCTAssertTrue(wokeToActive, "Distributed notification must wake paused sleep into playingActive boost")
+
+        let settledToBackground = await waitForCondition(timeoutSeconds: 2.0) {
+            monitor.activeSleepSchedule == intervals.playingBackground
+        }
+        XCTAssertTrue(settledToBackground, "Boost from distributed notification must expire into playingBackground")
+
+        // 2. Control command while playing in background re-boosts to playingActive, then drops back to playingBackground.
+        try await monitor.nextTrack()
+        XCTAssertEqual(monitor.currentPollSchedule(), intervals.playingActive)
+
+        let boostedByControl = await waitForCondition(timeoutSeconds: 2.0) {
+            monitor.activeSleepSchedule == intervals.playingActive
+        }
+        XCTAssertTrue(boostedByControl, "User control command must wake background sleep into playingActive boost")
+
+        let returnedToBackground = await waitForCondition(timeoutSeconds: 2.0) {
+            monitor.activeSleepSchedule == intervals.playingBackground
+        }
+        XCTAssertTrue(returnedToBackground, "Boost from control command must expire back to playingBackground")
+    }
+
+    func testDeactivatingSpotifyWhilePausedDoesNotTriggerConfirmation() async {
+        let intervals = SpotifyPlaybackMonitor.PollIntervals(
+            permissionDenied: .init(intervalNanoseconds: 2_500_000_000),
+            notRunning: .init(intervalNanoseconds: 2_500_000_000),
+            playingActive: .init(intervalNanoseconds: 30_000_000),
+            playingBackground: .init(intervalNanoseconds: 2_500_000_000),
+            pausedOrStopped: .init(intervalNanoseconds: 2_500_000_000)
+        )
+
+        let bridge = MockSpotifyBridge()
+        let workspaceCenter = NotificationCenter()
+        let paused = PlaybackSnapshot(status: .paused, track: makeTrack(), position: 22.0, isSpotifyRunning: true)
+        bridge.setSnapshot(paused)
+
+        let monitor = makeAdaptiveMonitor(
+            bridge: bridge,
+            workspaceCenter: workspaceCenter,
+            pollIntervals: intervals,
+            boostDuration: 0.18,
+            confirmDelayNs: 15_000_000,
+            initialIsSpotifyFrontmost: { true }
+        )
+        let collector = EventCollector()
+        let consumer = collector.start(consuming: monitor.events())
+        defer {
+            monitor.stop()
+            consumer.cancel()
+        }
+
+        let gotPaused = await collector.waitUntil { events, _ in events.contains(.snapshot(paused)) }
+        XCTAssertTrue(gotPaused)
+        let inPausedSleep = await waitForCondition { monitor.activeSleepSchedule == intervals.pausedOrStopped }
+        XCTAssertTrue(inPausedSleep)
+
+        let countBeforeDeactivate = bridge.fetchCount
+        workspaceCenter.post(
+            name: NSWorkspace.didActivateApplicationNotification,
+            object: nil,
+            userInfo: ["bundleID": "com.apple.Finder"]
+        )
+
+        try? await Task.sleep(nanoseconds: 120_000_000)
+        XCTAssertEqual(bridge.fetchCount, countBeforeDeactivate, "Deactivating paused Spotify must not trigger confirmation polls")
+        XCTAssertEqual(monitor.currentPollSchedule(), intervals.pausedOrStopped)
     }
 
     // MARK: - Bridge & Duration Normalization Tests
