@@ -48,22 +48,25 @@ public enum TextEffectStyle: String, Codable, CaseIterable, Sendable, Identifiab
 public enum ProviderPreference: String, Codable, CaseIterable, Sendable, Identifiable {
     case auto
     case neteaseFirst
+    case kugouFirst
     case lrclibOnly
 
     public var id: String { rawValue }
 
     public var title: String {
         switch self {
-        case .auto: return L10n.Models.providerAuto
+        case .auto: return L10n.Settings.providerAuto
         case .neteaseFirst: return L10n.Models.providerNetEaseFirst
+        case .kugouFirst: return L10n.Settings.providerKugouFirst
         case .lrclibOnly: return L10n.Models.providerLRCLIBOnly
         }
     }
 
     public var providerOrder: [LyricsProviderID] {
         switch self {
-        case .auto: return [.lrclib, .netease]
-        case .neteaseFirst: return [.netease, .lrclib]
+        case .auto: return [.lrclib, .netease, .kugou]
+        case .neteaseFirst: return [.netease, .kugou, .lrclib]
+        case .kugouFirst: return [.kugou, .netease, .lrclib]
         case .lrclibOnly: return [.lrclib]
         }
     }

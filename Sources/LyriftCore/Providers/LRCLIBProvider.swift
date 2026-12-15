@@ -9,6 +9,26 @@ public struct LRCLIBRecord: Decodable, Equatable, Sendable {
     public let instrumental: Bool?
     public let plainLyrics: String?
     public let syncedLyrics: String?
+
+    public init(
+        id: Int? = nil,
+        trackName: String? = nil,
+        artistName: String? = nil,
+        albumName: String? = nil,
+        duration: Double? = nil,
+        instrumental: Bool? = nil,
+        plainLyrics: String? = nil,
+        syncedLyrics: String? = nil
+    ) {
+        self.id = id
+        self.trackName = trackName
+        self.artistName = artistName
+        self.albumName = albumName
+        self.duration = duration
+        self.instrumental = instrumental
+        self.plainLyrics = plainLyrics
+        self.syncedLyrics = syncedLyrics
+    }
 }
 
 public final class LRCLIBProvider: LyricsProvider {
@@ -63,6 +83,75 @@ public final class LRCLIBProvider: LyricsProvider {
         return exactPlainFallback
     }
 
+    public func searchCandidates(query: String, for track: Track) async throws -> [LyricsSearchCandidate] {
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return [] }
+
+        let records = try await search(queryItems: [URLQueryItem(name: "q", value: trimmed)])
+        var seenIDs: Set<String> = []
+        var candidates: [LyricsSearchCandidate] = []
+        candidates.reserveCapacity(records.count)
+
+        for (index, record) in records.enumerated() {
+            let hasSynced = !(record.syncedLyrics?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+            let hasPlain = !(record.plainLyrics?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+            let isInstrumental = record.instrumental == true
+            guard hasSynced || hasPlain || isInstrumental else { continue }
+
+            let titleRaw = record.trackName?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let title = (titleRaw?.isEmpty == false) ? titleRaw! : track.name
+            let artist = record.artistName?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let albumRaw = record.albumName?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let album = (albumRaw?.isEmpty == false) ? albumRaw : nil
+            let duration = record.duration.flatMap { $0 > 0 ? $0 : nil }
+
+            let candidateID: String
+            if let recordID = record.id {
+                candidateID = "lrclib:\(recordID)"
+            } else {
+                candidateID = "lrclib:idx:\(index):\(title):\(artist)"
+            }
+            guard seenIDs.insert(candidateID).inserted else { continue }
+
+            let score = LyricsMatcher.scoreManualCandidate(
+                query: trimmed,
+                track: track,
+                candidateTitle: title,
+                candidateArtist: artist,
+                candidateDuration: duration,
+                hasSyncedLyrics: hasSynced
+            )
+
+            candidates.append(
+                LyricsSearchCandidate(
+                    id: candidateID,
+                    provider: .lrclib,
+                    title: title,
+                    artist: artist,
+                    album: album,
+                    duration: duration,
+                    hasSyncedLyrics: hasSynced,
+                    score: score,
+                    payload: .lrclib(record)
+                )
+            )
+        }
+
+        return candidates.sorted { lhs, rhs in
+            if lhs.hasSyncedLyrics != rhs.hasSyncedLyrics {
+                return lhs.hasSyncedLyrics == true
+            }
+            return lhs.score > rhs.score
+        }
+    }
+
+    public func fetchCandidate(_ candidate: LyricsSearchCandidate, for track: Track) async throws -> LyricsDocument? {
+        guard case let .lrclib(record) = candidate.payload else {
+            return nil
+        }
+        return Self.convertRecord(record, for: track)
+    }
+
     private func fetchExact(for track: Track) async throws -> LRCLIBRecord? {
         var components = URLComponents(string: "https://lrclib.net/api/get")!
         var items: [URLQueryItem] = [
@@ -95,22 +184,51 @@ public final class LRCLIBProvider: LyricsProvider {
     }
 
     private func fetchSearchCandidates(for track: Track) async throws -> [LRCLIBRecord] {
-        // First query using cleaned track name + primary artist.
-        let cleaned = track.cleanedName.isEmpty ? track.name : track.cleanedName
-        let artist = track.primaryArtist.isEmpty ? track.artist : track.primaryArtist
+        let variants = Self.resolvedTitleVariants(for: track)
+        let artist = (track.primaryArtist.isEmpty ? track.artist : track.primaryArtist)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
 
-        let structured = try await search(queryItems: [
-            URLQueryItem(name: "track_name", value: cleaned),
-            URLQueryItem(name: "artist_name", value: artist)
-        ])
-        if !structured.isEmpty {
-            return structured
+        // 1. Structured `track_name` + `artist_name` search across title variants.
+        if !artist.isEmpty {
+            for variant in variants {
+                let structured = try await search(queryItems: [
+                    URLQueryItem(name: "track_name", value: variant),
+                    URLQueryItem(name: "artist_name", value: artist)
+                ])
+                if Self.selectBestCandidate(structured, for: track) != nil {
+                    return structured
+                }
+            }
+
+            // 2. Broader keyword query `q = "variant artist"` across title variants.
+            for variant in variants {
+                let query = "\(variant) \(artist)".trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !query.isEmpty else { continue }
+                let keywordResults = try await search(queryItems: [URLQueryItem(name: "q", value: query)])
+                if Self.selectBestCandidate(keywordResults, for: track) != nil {
+                    return keywordResults
+                }
+            }
         }
 
-        // Broader keyword query fallback.
-        let query = "\(cleaned) \(artist)".trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !query.isEmpty else { return [] }
-        return try await search(queryItems: [URLQueryItem(name: "q", value: query)])
+        // 3. Title-only `track_name` fallback across title variants (protected by LyricsMatcher's guardrails).
+        for variant in variants {
+            let titleOnly = try await search(queryItems: [URLQueryItem(name: "track_name", value: variant)])
+            if Self.selectBestCandidate(titleOnly, for: track) != nil {
+                return titleOnly
+            }
+        }
+
+        return []
+    }
+
+    private static func resolvedTitleVariants(for track: Track) -> [String] {
+        let variants = track.searchTitleVariants
+        if !variants.isEmpty {
+            return variants
+        }
+        let raw = track.name.trimmingCharacters(in: .whitespacesAndNewlines)
+        return raw.isEmpty ? [] : [raw]
     }
 
     private func search(queryItems: [URLQueryItem]) async throws -> [LRCLIBRecord] {

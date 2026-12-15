@@ -18,6 +18,16 @@ public struct Track: Codable, Equatable, Hashable, Sendable {
         options: [.caseInsensitive]
     )
 
+    private static let trailingBracketSubtitleRegex = try! NSRegularExpression(
+        pattern: #"\s*[\(\[（【][^\)\]）】]*[\)\]）】]\s*$"#
+    )
+
+    private static let dashSubtitleSeparatorRegex = try! NSRegularExpression(
+        pattern: #"\s+[-–—]\s+"#
+    )
+
+    private static let traditionalToSimplified = StringTransform("Traditional-Simplified")
+
     private static let primaryArtistSeparators = [
         ",",
         ";",
@@ -85,6 +95,90 @@ public struct Track: Codable, Equatable, Hashable, Sendable {
         }
         let trimmed = result.trimmingCharacters(in: .whitespacesAndNewlines)
         return trimmed.isEmpty ? name.trimmingCharacters(in: .whitespacesAndNewlines) : trimmed
+    }
+
+    /// Strips general trailing parenthetical/bracketed subtitles (including full-width brackets)
+    /// and trailing " - <subtitle>" / " – <subtitle>" segments, ONLY when a base title of at least
+    /// 2 non-whitespace characters remains.
+    public var strippedSubtitleName: String {
+        var current = cleanedName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !current.isEmpty else { return "" }
+
+        while true {
+            var changed = false
+
+            let fullRange = NSRange(current.startIndex..., in: current)
+            if let match = Self.trailingBracketSubtitleRegex.firstMatch(in: current, range: fullRange),
+               let swiftRange = Range(match.range, in: current)
+            {
+                let candidate = String(current[..<swiftRange.lowerBound]).trimmingCharacters(in: .whitespacesAndNewlines)
+                if Self.hasSufficientBaseTitle(candidate) {
+                    current = candidate
+                    changed = true
+                }
+            }
+
+            if !changed {
+                let dashRange = NSRange(current.startIndex..., in: current)
+                let matches = Self.dashSubtitleSeparatorRegex.matches(in: current, range: dashRange)
+                if let lastMatch = matches.last,
+                   let swiftRange = Range(lastMatch.range, in: current)
+                {
+                    let candidate = String(current[..<swiftRange.lowerBound]).trimmingCharacters(in: .whitespacesAndNewlines)
+                    if Self.hasSufficientBaseTitle(candidate) {
+                        current = candidate
+                        changed = true
+                    }
+                }
+            }
+
+            if !changed {
+                break
+            }
+        }
+
+        return current
+    }
+
+    /// Ordered, deduplicated, non-empty search title variants derived from `[cleanedName, strippedSubtitleName]`
+    /// plus their `Traditional-Simplified` transformed forms when different.
+    public var searchTitleVariants: [String] {
+        var rawBases: [String] = []
+        let cleaned = cleanedName.trimmingCharacters(in: .whitespacesAndNewlines)
+        let stripped = strippedSubtitleName.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        if !cleaned.isEmpty { rawBases.append(cleaned) }
+        if !stripped.isEmpty { rawBases.append(stripped) }
+
+        var candidates = rawBases
+        for base in rawBases {
+            if let simplified = base.applyingTransform(Self.traditionalToSimplified, reverse: false)?
+                .trimmingCharacters(in: .whitespacesAndNewlines),
+               !simplified.isEmpty,
+               simplified != base
+            {
+                candidates.append(simplified)
+            }
+        }
+
+        var seen: Set<String> = []
+        var result: [String] = []
+        result.reserveCapacity(candidates.count)
+        for item in candidates where seen.insert(item).inserted {
+            result.append(item)
+        }
+        return result
+    }
+
+    private static func hasSufficientBaseTitle(_ candidate: String) -> Bool {
+        var nonWhitespaceCount = 0
+        for character in candidate where !character.isWhitespace {
+            nonWhitespaceCount += 1
+            if nonWhitespaceCount >= 2 {
+                return true
+            }
+        }
+        return false
     }
 
     /// Extracts primary artist before common collaboration separators while preserving band/duo names containing " & ".

@@ -9,6 +9,8 @@ private final class StubLyricsProvider: LyricsProvider {
     let id: LyricsProviderID
     private let callCountLock = OSAllocatedUnfairLock(initialState: 0)
     private let handler: @Sendable (Track) async throws -> LyricsDocument?
+    private let searchHandler: (@Sendable (String, Track) async throws -> [LyricsSearchCandidate])?
+    private let candidateFetchHandler: (@Sendable (LyricsSearchCandidate, Track) async throws -> LyricsDocument?)?
 
     var callCount: Int {
         callCountLock.withLock { $0 }
@@ -16,15 +18,33 @@ private final class StubLyricsProvider: LyricsProvider {
 
     init(
         id: LyricsProviderID,
-        handler: @escaping @Sendable (Track) async throws -> LyricsDocument?
+        handler: @escaping @Sendable (Track) async throws -> LyricsDocument?,
+        searchHandler: (@Sendable (String, Track) async throws -> [LyricsSearchCandidate])? = nil,
+        candidateFetchHandler: (@Sendable (LyricsSearchCandidate, Track) async throws -> LyricsDocument?)? = nil
     ) {
         self.id = id
         self.handler = handler
+        self.searchHandler = searchHandler
+        self.candidateFetchHandler = candidateFetchHandler
     }
 
     func fetchLyrics(for track: Track) async throws -> LyricsDocument? {
         callCountLock.withLock { $0 += 1 }
         return try await handler(track)
+    }
+
+    func searchCandidates(query: String, for track: Track) async throws -> [LyricsSearchCandidate] {
+        if let searchHandler {
+            return try await searchHandler(query, track)
+        }
+        return []
+    }
+
+    func fetchCandidate(_ candidate: LyricsSearchCandidate, for track: Track) async throws -> LyricsDocument? {
+        if let candidateFetchHandler {
+            return try await candidateFetchHandler(candidate, track)
+        }
+        return nil
     }
 }
 
@@ -891,7 +911,12 @@ final class LyricsProvidersAndCacheTests: XCTestCase {
         XCTAssertEqual(decoded.backdropOpacity, 0.2, accuracy: 0.001)
         XCTAssertEqual(decoded.maxOverlayWidth, 1400, accuracy: 0.001)
 
-        XCTAssertEqual(LyricsProviderID.allCases, [.lrclib, .netease])
+        XCTAssertEqual(LyricsProviderID.allCases, [.lrclib, .netease, .kugou])
+        XCTAssertEqual(ProviderPreference.allCases, [.auto, .neteaseFirst, .kugouFirst, .lrclibOnly])
+        XCTAssertEqual(ProviderPreference.auto.providerOrder, [.lrclib, .netease, .kugou])
+        XCTAssertEqual(ProviderPreference.neteaseFirst.providerOrder, [.netease, .kugou, .lrclib])
+        XCTAssertEqual(ProviderPreference.kugouFirst.providerOrder, [.kugou, .netease, .lrclib])
+        XCTAssertEqual(ProviderPreference.lrclibOnly.providerOrder, [.lrclib])
     }
 
     func testAppSettingsMigratesLegacyV01AccentColorSafely() throws {
@@ -1074,5 +1099,734 @@ final class LyricsProvidersAndCacheTests: XCTestCase {
         XCTAssertEqual(decodedV02.backdropOpacity, 0.72, accuracy: 0.001)
         XCTAssertEqual(decodedV02.secondaryColor.alpha, 0.74, accuracy: 0.001)
         XCTAssertNil(decodedV02.matchingStylePreset)
+    }
+
+    // MARK: - Track Subtitle Stripping & Search Title Variants
+
+    func testTrackStrippedSubtitleNameAndSearchTitleVariants() {
+        let sunny = Track(id: "s1", name: "晴天 (Sunny Day)", artist: "Jay Chou")
+        XCTAssertEqual(sunny.cleanedName, "晴天 (Sunny Day)")
+        XCTAssertEqual(sunny.strippedSubtitleName, "晴天")
+        XCTAssertEqual(sunny.searchTitleVariants, ["晴天 (Sunny Day)", "晴天"])
+
+        let arcane = Track(
+            id: "s2",
+            name: "孤勇者 (《英雄联盟：双城之战》动画剧集中文主题曲)",
+            artist: "Eason Chan"
+        )
+        XCTAssertEqual(arcane.strippedSubtitleName, "孤勇者")
+        XCTAssertEqual(
+            arcane.searchTitleVariants,
+            ["孤勇者 (《英雄联盟：双城之战》动画剧集中文主题曲)", "孤勇者"]
+        )
+
+        let fullWidthOST = Track(
+            id: "s2b",
+            name: "孤勇者（《英雄联盟：双城之战》动画剧集中文主题曲）",
+            artist: "陈奕迅"
+        )
+        XCTAssertEqual(fullWidthOST.strippedSubtitleName, "孤勇者")
+
+        let squareChinese = Track(id: "s2c", name: "晴天【影视原声】", artist: "周杰伦")
+        XCTAssertEqual(squareChinese.strippedSubtitleName, "晴天")
+
+        let yoasobi = Track(id: "s3", name: "夜に駆ける - Racing into the Night", artist: "YOASOBI")
+        XCTAssertEqual(yoasobi.strippedSubtitleName, "夜に駆ける")
+        XCTAssertEqual(yoasobi.searchTitleVariants, ["夜に駆ける - Racing into the Night", "夜に駆ける"])
+
+        let enDash = Track(id: "s3b", name: "夜に駆ける – Racing into the Night", artist: "YOASOBI")
+        XCTAssertEqual(enDash.strippedSubtitleName, "夜に駆ける")
+
+        let traditional = Track(id: "s4", name: "說好不哭", artist: "周杰倫")
+        XCTAssertEqual(traditional.strippedSubtitleName, "說好不哭")
+        XCTAssertEqual(traditional.searchTitleVariants, ["說好不哭", "说好不哭"])
+
+        let traditionalWithSubtitle = Track(id: "s4b", name: "說好不哭 (Won't Cry)", artist: "Jay Chou")
+        XCTAssertEqual(traditionalWithSubtitle.strippedSubtitleName, "說好不哭")
+        XCTAssertEqual(
+            traditionalWithSubtitle.searchTitleVariants,
+            ["說好不哭 (Won't Cry)", "說好不哭", "说好不哭 (Won't Cry)", "说好不哭"]
+        )
+
+        // cleanedName MUST still preserve "(Without You)", while strippedSubtitleName strips it as a fallback variant.
+        let withoutYou = Track(id: "s5", name: "Love (Without You)", artist: "Artist")
+        XCTAssertEqual(withoutYou.cleanedName, "Love (Without You)")
+        XCTAssertEqual(withoutYou.strippedSubtitleName, "Love")
+        XCTAssertEqual(withoutYou.searchTitleVariants, ["Love (Without You)", "Love"])
+
+        // Guardrail: never strip when fewer than 2 non-whitespace characters would remain.
+        let singleCharCJK = Track(id: "s6", name: "我 (电影版)", artist: "Artist")
+        XCTAssertEqual(singleCharCJK.strippedSubtitleName, "我 (电影版)")
+
+        let singleCharDash = Track(id: "s7", name: "A - Extended Version", artist: "Artist")
+        XCTAssertEqual(singleCharDash.strippedSubtitleName, "A - Extended Version")
+    }
+
+    // MARK: - Matcher: Romanization, Aliases & 5.5s Cross-Script Tolerance
+
+    func testMatcherRomanizationMatchesChineseAndJapaneseArtists() {
+        XCTAssertEqual(LyricsMatcher.romanize("毛不易"), "mao bu yi")
+        XCTAssertEqual(LyricsMatcher.romanize("周杰伦"), "zhou jie lun")
+        XCTAssertEqual(LyricsMatcher.romanize("米津玄師"), "mi jin xuan shi")
+        XCTAssertEqual(LyricsMatcher.romanize("宇多田ヒカル"), "yu duo tian hikaru")
+
+        // Mao Buyi vs 毛不易 matches strongly even without duration.
+        let maoTrack = Track(id: "r1", name: "消愁", artist: "Mao Buyi", duration: 0)
+        let maoScore = LyricsMatcher.scoreCandidate(
+            track: maoTrack,
+            candidateTitle: "消愁",
+            candidateArtist: "毛不易",
+            candidateDuration: nil,
+            hasSyncedLyrics: true
+        )
+        XCTAssertGreaterThanOrEqual(maoScore, 0.90)
+
+        // Hikaru Utada vs 宇多田ヒカル matches strongly even without duration.
+        let utadaTrack = Track(id: "r2", name: "First Love", artist: "Hikaru Utada", duration: 0)
+        let utadaScore = LyricsMatcher.scoreCandidate(
+            track: utadaTrack,
+            candidateTitle: "First Love",
+            candidateArtist: "宇多田ヒカル",
+            candidateDuration: nil,
+            hasSyncedLyrics: true
+        )
+        XCTAssertGreaterThanOrEqual(utadaScore, 0.80)
+    }
+
+    func testMatcherSupportsCandidateAliasesAndWidenedCrossScriptDurationGuardrail() {
+        // NetEase title alias ("Racing Into the Night") matches English Spotify title.
+        let racingTrack = Track(id: "a1", name: "Racing into the Night", artist: "YOASOBI", duration: 261)
+        let aliasTitleScore = LyricsMatcher.scoreCandidate(
+            track: racingTrack,
+            candidateTitle: "夜に駆ける",
+            candidateArtist: "YOASOBI",
+            candidateDuration: 261,
+            hasSyncedLyrics: true,
+            candidateTitleAliases: ["Racing Into the Night"]
+        )
+        XCTAssertGreaterThanOrEqual(aliasTitleScore, 1.0)
+
+        // NetEase artist alias ("Jay Chou") matches even if duration is missing or off by > 5.5s.
+        let jayAliasTrack = Track(id: "a2", name: "晴天", artist: "Jay Chou", duration: 269)
+        let aliasArtistScore = LyricsMatcher.scoreCandidate(
+            track: jayAliasTrack,
+            candidateTitle: "晴天",
+            candidateArtist: "周杰伦",
+            candidateDuration: 280,
+            hasSyncedLyrics: true,
+            candidateArtistAliases: ["Jay Chou"]
+        )
+        XCTAssertGreaterThanOrEqual(aliasArtistScore, 0.90)
+
+        // Cross-script artist without alias ("Jay Chou" vs "周杰伦") passes at Δ = 4.0s (<= 5.5s).
+        let delta4sScore = LyricsMatcher.scoreCandidate(
+            track: Track(id: "a3", name: "晴天 (Sunny Day)", artist: "Jay Chou", duration: 269),
+            candidateTitle: "晴天",
+            candidateArtist: "周杰伦",
+            candidateDuration: 273,
+            hasSyncedLyrics: true
+        )
+        XCTAssertGreaterThanOrEqual(delta4sScore, 0.70)
+
+        // Same-title different-artist STILL rejected when Δ > 5.5s (e.g. 6.0s) or duration missing.
+        let delta6sRejected = LyricsMatcher.scoreCandidate(
+            track: Track(id: "a4", name: "Stay", artist: "Rihanna", duration: 240),
+            candidateTitle: "Stay",
+            candidateArtist: "Zedd",
+            candidateDuration: 246,
+            hasSyncedLyrics: true
+        )
+        XCTAssertEqual(delta6sRejected, 0)
+
+        let missingDurationCrossScriptRejected = LyricsMatcher.scoreCandidate(
+            track: Track(id: "a5", name: "晴天", artist: "Jay Chou", duration: 269),
+            candidateTitle: "晴天",
+            candidateArtist: "周杰伦",
+            candidateDuration: nil,
+            hasSyncedLyrics: true
+        )
+        XCTAssertEqual(missingDurationCrossScriptRejected, 0)
+    }
+
+    // MARK: - KugouProvider Tests
+
+    func testKugouProviderSearchDownloadBOMInstrumentalFallbackAndErrors() async throws {
+        let token = UUID().uuidString
+        defer { MockURLProtocol.unregister(token: token) }
+
+        // 1. Search with durationMs, Base64 LRC download with UTF-8 BOM stripping.
+        let bomLRC = "\u{FEFF}[00:28.50]故事的小黄花\n[00:32.00]从出生那年就飘着"
+        let bomBase64 = Data(bomLRC.utf8).base64EncodedString()
+        let captured = OSAllocatedUnfairLock(initialState: (searchURLs: [URL](), downloadURLs: [URL]()))
+
+        MockURLProtocol.register(token: token) { request in
+            let url = request.url!
+            let resp = HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!
+            if url.path == "/search" {
+                captured.withLock { $0.searchURLs.append(url) }
+                let components = URLComponents(url: url, resolvingAgainstBaseURL: false)
+                let keyword = components?.queryItems?.first(where: { $0.name == "keyword" })?.value ?? ""
+                // Only match title-only fallback ("晴天") after combined queries return empty.
+                if keyword == "晴天" {
+                    let json = """
+                    {"status": 200, "errcode": 200, "candidates": [
+                        {"id": "1001", "accesskey": "KEY_EMPTY", "song": "晴天", "singer": "周杰伦", "duration": 269000, "score": 60},
+                        {"id": "1002", "accesskey": "KEY_OK", "song": "晴天", "singer": "周杰伦", "duration": 273000, "score": 55}
+                    ]}
+                    """
+                    return (resp, Data(json.utf8))
+                }
+                return (resp, Data(#"{"status": 200, "candidates": []}"#.utf8))
+            } else if url.path == "/download" {
+                captured.withLock { $0.downloadURLs.append(url) }
+                let components = URLComponents(url: url, resolvingAgainstBaseURL: false)
+                let id = components?.queryItems?.first(where: { $0.name == "id" })?.value ?? ""
+                if id == "1001" {
+                    // Top candidate has empty content -> must inspect next candidate (up to top 3).
+                    return (resp, Data(#"{"status": 200, "content": ""}"#.utf8))
+                }
+                let json = #"{"status": 200, "content": "\#(bomBase64)", "fmt": "lrc", "charset": "utf8"}"#
+                return (resp, Data(json.utf8))
+            }
+            return (resp, Data())
+        }
+
+        let provider = KugouProvider(session: MockURLProtocol.makeSession(token: token))
+        let track = Track(id: "kg1", name: "晴天 (Sunny Day)", artist: "Jay Chou", duration: 269)
+        let doc = try await provider.fetchLyrics(for: track)
+
+        XCTAssertEqual(doc?.provider, .kugou)
+        XCTAssertEqual(doc?.kind, .synced)
+        XCTAssertEqual(doc?.lines.count, 2)
+        XCTAssertEqual(doc?.lines.first?.text, "故事的小黄花")
+        XCTAssertFalse(doc?.plainText?.contains("\u{FEFF}") ?? true)
+
+        let reqSnapshot = captured.withLock { $0 }
+        // Verify duration=269000 was sent on search requests and title-only fallback occurred.
+        XCTAssertGreaterThanOrEqual(reqSnapshot.searchURLs.count, 3)
+        for url in reqSnapshot.searchURLs {
+            let items = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems ?? []
+            XCTAssertEqual(items.first(where: { $0.name == "ver" })?.value, "1")
+            XCTAssertEqual(items.first(where: { $0.name == "man" })?.value, "yes")
+            XCTAssertEqual(items.first(where: { $0.name == "client" })?.value, "pc")
+            XCTAssertEqual(items.first(where: { $0.name == "duration" })?.value, "269000")
+        }
+        XCTAssertEqual(reqSnapshot.downloadURLs.count, 2)
+
+        // 2. Omit duration when track.duration <= 0 and detect pure instrumental placeholder.
+        let instBase64 = Data("[00:00.00]纯音乐，请欣赏".utf8).base64EncodedString()
+        let sawDurationParam = OSAllocatedUnfairLock(initialState: false)
+        MockURLProtocol.register(token: token) { request in
+            let url = request.url!
+            let resp = HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!
+            if url.path == "/search" {
+                let items = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems ?? []
+                if items.contains(where: { $0.name == "duration" }) {
+                    sawDurationParam.withLock { $0 = true }
+                }
+                let json = #"{"status": 200, "candidates": [{"id": "2001", "accesskey": "INST", "song": "Summer", "singer": "Joe Hisaishi", "duration": 180000, "score": 60}]}"#
+                return (resp, Data(json.utf8))
+            }
+            let json = #"{"status": 200, "content": "\#(instBase64)"}"#
+            return (resp, Data(json.utf8))
+        }
+
+        let instDoc = try await provider.fetchLyrics(for: Track(id: "kg2", name: "Summer", artist: "Joe Hisaishi", duration: 0))
+        XCTAssertEqual(instDoc?.provider, .kugou)
+        XCTAssertEqual(instDoc?.kind, .instrumental)
+        XCTAssertEqual(instDoc?.lines, [])
+        XCTAssertFalse(sawDurationParam.withLock { $0 })
+
+        // 3. Throw LyricsProviderError on HTTP 500.
+        MockURLProtocol.register(token: token) { request in
+            let resp = HTTPURLResponse(url: request.url!, statusCode: 500, httpVersion: nil, headerFields: nil)!
+            return (resp, Data())
+        }
+        do {
+            _ = try await provider.fetchLyrics(for: track)
+            XCTFail("Expected Kugou HTTP 500 to throw")
+        } catch let error as LyricsProviderError {
+            XCTAssertEqual(error, .httpError(provider: .kugou, statusCode: 500))
+        }
+    }
+
+    // MARK: - Upgraded NetEase & LRCLIB Tests
+
+    func testNetEaseSendsCookieLimit15DecodesAliasesAndChecksTop4Candidates() async throws {
+        let token = UUID().uuidString
+        defer { MockURLProtocol.unregister(token: token) }
+
+        let state = OSAllocatedUnfairLock(initialState: (sawCookie: false, sawLimit15: false, lyricIDs: [String]()))
+        MockURLProtocol.register(token: token) { request in
+            let url = request.url!
+            let resp = HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!
+            if request.value(forHTTPHeaderField: "Cookie") == "os=pc; appver=2.9.7; channel=netease" {
+                state.withLock { $0.sawCookie = true }
+            }
+            if url.path.contains("/api/search/get/web") {
+                let bodyData: Data?
+                if let direct = request.httpBody {
+                    bodyData = direct
+                } else if let stream = request.httpBodyStream {
+                    stream.open()
+                    defer { stream.close() }
+                    var collected = Data()
+                    var buffer = [UInt8](repeating: 0, count: 1024)
+                    while stream.hasBytesAvailable {
+                        let read = stream.read(&buffer, maxLength: buffer.count)
+                        if read <= 0 { break }
+                        collected.append(buffer, count: read)
+                    }
+                    bodyData = collected
+                } else {
+                    bodyData = nil
+                }
+                if let body = bodyData, let bodyStr = String(data: body, encoding: .utf8),
+                   bodyStr.contains("limit=15")
+                {
+                    state.withLock { $0.sawLimit15 = true }
+                }
+                // Return 4 matching songs using alias/tns; only the 4th has synced lyrics.
+                let json = """
+                {"code": 200, "result": {"songs": [
+                    {"id": 101, "name": "夜に駆ける", "duration": 261000, "alias": ["Racing Into the Night"], "artists": [{"name": "YOASOBI"}], "album": {"name": "THE BOOK"}},
+                    {"id": 102, "name": "夜に駆ける", "duration": 261500, "tns": ["Racing Into the Night"], "artists": [{"name": "YOASOBI"}]},
+                    {"id": 103, "name": "夜に駆ける", "duration": 262000, "alias": ["Racing Into the Night"], "artists": [{"name": "YOASOBI"}]},
+                    {"id": 104, "name": "夜に駆ける", "duration": 262500, "alias": ["Racing Into the Night"], "artists": [{"name": "YOASOBI"}]}
+                ]}}
+                """
+                return (resp, Data(json.utf8))
+            } else {
+                let items = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems ?? []
+                let id = items.first(where: { $0.name == "id" })?.value ?? ""
+                state.withLock { $0.lyricIDs.append(id) }
+                if id == "104" {
+                    let json = #"{"code": 200, "lrc": {"lyric": "[00:05.00]沈むように溶けてゆくように"}}"#
+                    return (resp, Data(json.utf8))
+                }
+                let json = #"{"code": 200, "lrc": {"lyric": ""}}"#
+                return (resp, Data(json.utf8))
+            }
+        }
+
+        let provider = NetEaseProvider(session: MockURLProtocol.makeSession(token: token))
+        let track = Track(id: "ne1", name: "Racing into the Night", artist: "YOASOBI", duration: 261)
+        let doc = try await provider.fetchLyrics(for: track)
+
+        XCTAssertEqual(doc?.provider, .netease)
+        XCTAssertEqual(doc?.kind, .synced)
+        XCTAssertEqual(doc?.lines.first?.text, "沈むように溶けてゆくように")
+
+        let snapshot = state.withLock { $0 }
+        XCTAssertTrue(snapshot.sawCookie)
+        XCTAssertTrue(snapshot.sawLimit15)
+        XCTAssertEqual(snapshot.lyricIDs, ["101", "102", "103", "104"])
+
+        // Verify artist.alias ("Jay Chou") ranks 周杰伦 without needing tight duration.
+        let jaySongJSON = """
+        {"id": 186016, "name": "晴天", "duration": 280000, "artists": [{"name": "周杰伦", "alias": ["Jay Chou"]}]}
+        """
+        let jaySong = try JSONDecoder().decode(NetEaseSong.self, from: Data(jaySongJSON.utf8))
+        let ranked = NetEaseProvider.rankSongs(
+            [jaySong],
+            for: Track(id: "ne-jay", name: "晴天", artist: "Jay Chou", duration: 269)
+        )
+        XCTAssertEqual(ranked.map(\.id), [186016])
+    }
+
+    func testLRCLIBFallsBackThroughTitleVariantsAndTitleOnlyWithGuardrails() async throws {
+        let token = UUID().uuidString
+        defer { MockURLProtocol.unregister(token: token) }
+
+        let queries = OSAllocatedUnfairLock(initialState: [String]())
+        MockURLProtocol.register(token: token) { request in
+            let url = request.url!
+            if url.path == "/api/get" {
+                let resp = HTTPURLResponse(url: url, statusCode: 404, httpVersion: nil, headerFields: nil)!
+                return (resp, Data())
+            }
+            let resp = HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!
+            let items = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems ?? []
+            let trackName = items.first(where: { $0.name == "track_name" })?.value
+            let artistName = items.first(where: { $0.name == "artist_name" })?.value
+            let q = items.first(where: { $0.name == "q" })?.value
+            queries.withLock { $0.append("\(trackName ?? "")|\(artistName ?? "")|\(q ?? "")") }
+
+            // Return synced record only on simplified title-only fallback `track_name=说好不哭`.
+            if trackName == "说好不哭" && artistName == nil {
+                let json = """
+                [{"id": 9001, "trackName": "说好不哭", "artistName": "周杰伦", "duration": 225, "instrumental": false, "syncedLyrics": "[00:10.00]没有了联络 后来的生活"}]
+                """
+                return (resp, Data(json.utf8))
+            }
+            return (resp, Data("[]".utf8))
+        }
+
+        let provider = LRCLIBProvider(session: MockURLProtocol.makeSession(token: token))
+        let track = Track(id: "lrc-trad", name: "說好不哭 (Won't Cry)", artist: "Jay Chou", duration: 222)
+        let doc = try await provider.fetchLyrics(for: track)
+
+        XCTAssertEqual(doc?.provider, .lrclib)
+        XCTAssertEqual(doc?.kind, .synced)
+        XCTAssertEqual(doc?.lines.first?.text, "没有了联络 后来的生活")
+        XCTAssertTrue(queries.withLock { $0.contains("说好不哭||") })
+    }
+
+    // MARK: - LyricsService 3-Provider Lookup, Manual Candidate Search & Selection
+
+    func testLyricsServiceThreeProviderLookupFallsBackToKugou() async {
+        let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let track = Track(id: "sp:track:jay-kugou", name: "晴天", artist: "Jay Chou", duration: 269)
+        let kugouDoc = LyricsDocument(
+            trackID: track.id,
+            trackName: track.name,
+            artistName: track.artist,
+            provider: .kugou,
+            kind: .synced,
+            lines: [LyricLine(time: 28.0, text: "故事的小黄花")]
+        )
+
+        let lrclib = StubLyricsProvider(id: .lrclib) { _ in nil }
+        let netease = StubLyricsProvider(id: .netease) { _ in nil }
+        let kugou = StubLyricsProvider(id: .kugou) { _ in kugouDoc }
+
+        let cache = LyricsCache(
+            baseCacheDirectory: tempDir.appendingPathComponent("cache"),
+            baseSupportDirectory: tempDir.appendingPathComponent("support")
+        )
+        let service = LyricsService(providers: [lrclib, netease, kugou], cache: cache)
+
+        let result = await service.fetchLyrics(for: track, preference: .auto)
+        XCTAssertEqual(result.status, .found(kugouDoc, fromCache: false))
+        XCTAssertEqual(result.document?.provider, .kugou)
+        XCTAssertEqual(lrclib.callCount, 1)
+        XCTAssertEqual(netease.callCount, 1)
+        XCTAssertEqual(kugou.callCount, 1)
+    }
+
+    func testLyricsServiceSearchCandidatesAggregatesSortsAndSelectCandidatePersistsUserSelection() async throws {
+        let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let clock = TestClock()
+        let cache = LyricsCache(
+            baseCacheDirectory: tempDir.appendingPathComponent("cache"),
+            baseSupportDirectory: tempDir.appendingPathComponent("support"),
+            now: { clock.now() }
+        )
+
+        let track = Track(id: "sp:track:picker", name: "晴天", artist: "Jay Chou", duration: 269)
+
+        let lrcPlainRecord = LRCLIBRecord(
+            id: 50,
+            trackName: "晴天",
+            artistName: "周杰伦",
+            albumName: "叶惠美",
+            duration: 269,
+            instrumental: false,
+            plainLyrics: "故事的小黄花",
+            syncedLyrics: nil
+        )
+        let lrcSyncedRecord = LRCLIBRecord(
+            id: 51,
+            trackName: "晴天",
+            artistName: "周杰伦",
+            albumName: "叶惠美",
+            duration: 269,
+            instrumental: false,
+            plainLyrics: nil,
+            syncedLyrics: "[00:28.00]故事的小黄花"
+        )
+
+        let kugouCandidate = LyricsSearchCandidate(
+            id: "kugou:99:KEY",
+            provider: .kugou,
+            title: "晴天",
+            artist: "周杰伦",
+            album: nil,
+            duration: 269,
+            hasSyncedLyrics: true,
+            score: 1.15,
+            payload: .kugou(id: "99", accesskey: "KEY")
+        )
+        let neteaseCandidate = LyricsSearchCandidate(
+            id: "netease:186016",
+            provider: .netease,
+            title: "晴天",
+            artist: "周杰伦",
+            album: "叶惠美",
+            duration: 269,
+            hasSyncedLyrics: nil,
+            score: 1.20,
+            payload: .netease(songID: 186016)
+        )
+
+        let lrclib = StubLyricsProvider(
+            id: .lrclib,
+            handler: { _ in nil },
+            searchHandler: { _, _ in
+                [
+                    LyricsSearchCandidate(
+                        id: "lrclib:50",
+                        provider: .lrclib,
+                        title: "晴天",
+                        artist: "周杰伦",
+                        album: "叶惠美",
+                        duration: 269,
+                        hasSyncedLyrics: false,
+                        score: 0.90,
+                        payload: .lrclib(lrcPlainRecord)
+                    ),
+                    LyricsSearchCandidate(
+                        id: "lrclib:51",
+                        provider: .lrclib,
+                        title: "晴天",
+                        artist: "周杰伦",
+                        album: "叶惠美",
+                        duration: 269,
+                        hasSyncedLyrics: true,
+                        score: 1.05,
+                        payload: .lrclib(lrcSyncedRecord)
+                    )
+                ]
+            }
+        )
+        let netease = StubLyricsProvider(
+            id: .netease,
+            handler: { _ in nil },
+            searchHandler: { _, _ in [neteaseCandidate] },
+            candidateFetchHandler: { _, tr in
+                LyricsDocument(
+                    trackID: tr.id,
+                    trackName: tr.name,
+                    artistName: tr.artist,
+                    provider: .netease,
+                    kind: .synced,
+                    lines: [LyricLine(time: 28.0, text: "故事的小黄花", translation: "Yellow flower")],
+                    fetchedAt: clock.now()
+                )
+            }
+        )
+        let kugou = StubLyricsProvider(
+            id: .kugou,
+            handler: { _ in nil },
+            searchHandler: { _, _ in [kugouCandidate] },
+            candidateFetchHandler: { _, tr in
+                LyricsDocument(
+                    trackID: tr.id,
+                    trackName: tr.name,
+                    artistName: tr.artist,
+                    provider: .kugou,
+                    kind: .plain,
+                    lines: [],
+                    plainText: "User selected Kugou plain lyrics",
+                    fetchedAt: clock.now()
+                )
+            }
+        )
+
+        let service = LyricsService(providers: [lrclib, netease, kugou], cache: cache)
+
+        // First record a negative cache entry to ensure selectCandidate clears it.
+        let notFound = await service.fetchLyrics(for: track, preference: .auto)
+        XCTAssertEqual(notFound.status, .notFound)
+
+        // Aggregate manual search candidates concurrently across all 3 providers.
+        let searchResult = await service.searchCandidates(query: "晴天 周杰伦", for: track, preference: .auto)
+        XCTAssertNil(searchResult.errorMessage)
+        // Sorted synced-first (true -> nil -> false), then score descending:
+        // kugou (true, 1.15) -> lrclib:51 (true, 1.05) -> netease (nil, 1.20) -> lrclib:50 (false, 0.90)
+        XCTAssertEqual(
+            searchResult.candidates.map(\.id),
+            ["kugou:99:KEY", "lrclib:51", "netease:186016", "lrclib:50"]
+        )
+
+        // Select the Kugou plain candidate -> persists isUserSelected == true, clears negative cache,
+        // stays compatible with EVERY ProviderPreference, and retains syncedTTL (30 days) even for plain lyrics!
+        let selected = try await service.selectCandidate(kugouCandidate, for: track)
+        XCTAssertTrue(selected.isUserSelected)
+        XCTAssertEqual(selected.provider, .kugou)
+
+        // Advance past plainTTL (24h) — user-selected plain doc MUST NOT expire!
+        clock.advance(by: 48 * 3600)
+
+        for preference in ProviderPreference.allCases {
+            let loaded = await service.fetchLyrics(for: track, preference: preference)
+            XCTAssertEqual(loaded.document, selected, "Expected user-selected doc to survive preference \(preference)")
+            XCTAssertTrue(loaded.fromCache)
+        }
+        // Providers were NOT called again after initial notFound fetch.
+        XCTAssertEqual(lrclib.callCount, 1)
+        XCTAssertEqual(netease.callCount, 1)
+        XCTAssertEqual(kugou.callCount, 1)
+    }
+
+    func testLyricsDocumentBackwardCompatibleDecodeAndKugouLocalization() throws {
+        // Legacy cached JSON without `isUserSelected` must decode with `isUserSelected == false`.
+        let legacyJSON = """
+        {
+            "trackID": "sp:1",
+            "trackName": "Song",
+            "artistName": "Artist",
+            "provider": "lrclib",
+            "kind": "synced",
+            "lines": [{"time": 1.0, "text": "Hello"}],
+            "lrcOffset": 0,
+            "fetchedAt": "2025-01-01T00:00:00Z"
+        }
+        """
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        let decoded = try decoder.decode(LyricsDocument.self, from: Data(legacyJSON.utf8))
+        XCTAssertFalse(decoded.isUserSelected)
+
+        // Verify ProviderPreference `.kugouFirst` Codable round-trip.
+        let settings = AppSettings(providerPreference: .kugouFirst)
+        let encodedSettings = try JSONEncoder().encode(settings)
+        let decodedSettings = try JSONDecoder().decode(AppSettings.self, from: encodedSettings)
+        XCTAssertEqual(decodedSettings.providerPreference, .kugouFirst)
+
+        // Verify bilingual localization for new provider, preference, and manual picker keys.
+        func collectNewStrings() -> [String] {
+            [
+                L10n.Providers.kugou,
+                L10n.Settings.providerAuto,
+                L10n.Settings.providerKugouFirst,
+                L10n.LyricsPicker.buttonHelp,
+                L10n.LyricsPicker.title,
+                L10n.LyricsPicker.searchPlaceholder,
+                L10n.LyricsPicker.searchButton,
+                L10n.LyricsPicker.searching,
+                L10n.LyricsPicker.noResults,
+                L10n.LyricsPicker.syncedBadge,
+                L10n.LyricsPicker.plainBadge,
+                L10n.LyricsPicker.instrumentalBadge,
+                L10n.LyricsPicker.currentBadge,
+                L10n.LyricsPicker.close,
+                L10n.LyricsPicker.applyError
+            ]
+        }
+
+        let en = L10n.withLanguage(.english) { collectNewStrings() }
+        let zh = L10n.withLanguage(.simplifiedChinese) { collectNewStrings() }
+        XCTAssertEqual(en.count, zh.count)
+        for (enStr, zhStr) in zip(en, zh) {
+            XCTAssertFalse(enStr.isEmpty)
+            XCTAssertFalse(zhStr.isEmpty)
+            XCTAssertNotEqual(enStr, zhStr)
+            XCTAssertFalse(enStr.unicodeScalars.contains { (0x4E00...0x9FFF).contains($0.value) }, "Unexpected CJK in EN: \(enStr)")
+            XCTAssertTrue(zhStr.unicodeScalars.contains { (0x4E00...0x9FFF).contains($0.value) }, "Expected CJK in ZH: \(zhStr)")
+        }
+    }
+
+    func testConcreteProvidersSearchCandidatesAndSelectCandidateEndToEnd() async throws {
+        let token = UUID().uuidString
+        defer { MockURLProtocol.unregister(token: token) }
+
+        let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let kugouBase64 = Data("[00:12.00]Kugou synced line".utf8).base64EncodedString()
+        MockURLProtocol.register(token: token) { request in
+            let url = request.url!
+            let resp = HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!
+            switch url.host {
+            case "lrclib.net":
+                let json = """
+                [{"id": 77, "trackName": "Lemon", "artistName": "Kenshi Yonezu", "albumName": "STRAY SHEEP", "duration": 255, "instrumental": false, "syncedLyrics": "[00:01.00]LRCLIB Lemon"}]
+                """
+                return (resp, Data(json.utf8))
+            case "music.163.com":
+                if url.path.contains("/api/search/get/web") {
+                    let json = """
+                    {"code": 200, "result": {"songs": [{"id": 536622304, "name": "Lemon", "duration": 255000, "artists": [{"name": "米津玄師", "alias": ["Kenshi Yonezu"]}], "album": {"name": "Lemon"}}]}}
+                    """
+                    return (resp, Data(json.utf8))
+                } else {
+                    let json = #"{"code": 200, "lrc": {"lyric": "[00:01.00]NetEase Lemon"}, "tlyric": {"lyric": "[00:01.00]网易云翻译"}}"#
+                    return (resp, Data(json.utf8))
+                }
+            case "lyrics.kugou.com":
+                if url.path == "/search" {
+                    let json = """
+                    {"status": 200, "candidates": [{"id": "88", "accesskey": "KGKEY", "song": "Lemon", "singer": "米津玄師", "duration": 255000, "score": 60}]}
+                    """
+                    return (resp, Data(json.utf8))
+                } else {
+                    let json = #"{"status": 200, "content": "\#(kugouBase64)"}"#
+                    return (resp, Data(json.utf8))
+                }
+            default:
+                return (resp, Data())
+            }
+        }
+
+        let session = MockURLProtocol.makeSession(token: token)
+        let cache = LyricsCache(
+            baseCacheDirectory: tempDir.appendingPathComponent("cache"),
+            baseSupportDirectory: tempDir.appendingPathComponent("support")
+        )
+        let service = LyricsService(
+            providers: [
+                LRCLIBProvider(session: session),
+                NetEaseProvider(session: session),
+                KugouProvider(session: session)
+            ],
+            cache: cache
+        )
+
+        let track = Track(id: "sp:e2e", name: "Lemon", artist: "Kenshi Yonezu", duration: 255)
+        let (candidates, errorMessage) = await service.searchCandidates(query: "Lemon", for: track, preference: .auto)
+        XCTAssertNil(errorMessage)
+        XCTAssertEqual(candidates.count, 3)
+
+        // Select each provider's candidate through `LyricsService.selectCandidate`.
+        let lrcCandidate = try XCTUnwrap(candidates.first(where: { $0.provider == .lrclib }))
+        let lrcDoc = try await service.selectCandidate(lrcCandidate, for: track)
+        XCTAssertEqual(lrcDoc.provider, .lrclib)
+        XCTAssertEqual(lrcDoc.lines.first?.text, "LRCLIB Lemon")
+        XCTAssertTrue(lrcDoc.isUserSelected)
+
+        let neCandidate = try XCTUnwrap(candidates.first(where: { $0.provider == .netease }))
+        XCTAssertEqual(neCandidate.album, "Lemon")
+        let neDoc = try await service.selectCandidate(neCandidate, for: track)
+        XCTAssertEqual(neDoc.provider, .netease)
+        XCTAssertEqual(neDoc.lines.first?.translation, "网易云翻译")
+        XCTAssertTrue(neDoc.isUserSelected)
+
+        let kgCandidate = try XCTUnwrap(candidates.first(where: { $0.provider == .kugou }))
+        let kgDoc = try await service.selectCandidate(kgCandidate, for: track)
+        XCTAssertEqual(kgDoc.provider, .kugou)
+        XCTAssertEqual(kgDoc.lines.first?.text, "Kugou synced line")
+        XCTAssertTrue(kgDoc.isUserSelected)
+
+        // Verify LyricsCache compatibility for non-user-selected docs with `.kugouFirst` and `.neteaseFirst`.
+        let autoKugou = LyricsDocument(
+            trackID: "c1",
+            trackName: "S",
+            artistName: "A",
+            provider: .kugou,
+            kind: .synced,
+            lines: [LyricLine(time: 1.0, text: "Line")],
+            isUserSelected: false
+        )
+        XCTAssertTrue(LyricsCache.isCacheCompatible(autoKugou, with: .auto))
+        XCTAssertTrue(LyricsCache.isCacheCompatible(autoKugou, with: .kugouFirst))
+        XCTAssertFalse(LyricsCache.isCacheCompatible(autoKugou, with: .lrclibOnly))
+        XCTAssertFalse(LyricsCache.isCacheCompatible(autoKugou, with: .neteaseFirst))
+
+        let autoNetEase = LyricsDocument(
+            trackID: "c2",
+            trackName: "S",
+            artistName: "A",
+            provider: .netease,
+            kind: .synced,
+            lines: [LyricLine(time: 1.0, text: "Line")],
+            isUserSelected: false
+        )
+        XCTAssertFalse(LyricsCache.isCacheCompatible(autoNetEase, with: .kugouFirst))
+        XCTAssertTrue(LyricsCache.isCacheCompatible(autoNetEase, with: .neteaseFirst))
     }
 }

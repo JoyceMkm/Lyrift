@@ -1,8 +1,67 @@
 import Foundation
 
+public enum LyricsCandidatePayload: Equatable, Sendable {
+    case lrclib(LRCLIBRecord)
+    case netease(songID: Int)
+    case kugou(id: String, accesskey: String)
+}
+
+public struct LyricsSearchCandidate: Identifiable, Equatable, Sendable {
+    public let id: String
+    public let provider: LyricsProviderID
+    public let title: String
+    public let artist: String
+    public let album: String?
+    public let duration: TimeInterval?
+    public let hasSyncedLyrics: Bool?
+    public let score: Double
+    public let payload: LyricsCandidatePayload
+
+    public init(
+        id: String,
+        provider: LyricsProviderID,
+        title: String,
+        artist: String,
+        album: String? = nil,
+        duration: TimeInterval? = nil,
+        hasSyncedLyrics: Bool? = nil,
+        score: Double = 0,
+        payload: LyricsCandidatePayload
+    ) {
+        self.id = id
+        self.provider = provider
+        self.title = title
+        self.artist = artist
+        self.album = album
+        self.duration = duration
+        self.hasSyncedLyrics = hasSyncedLyrics
+        self.score = score
+        self.payload = payload
+    }
+
+    public var isInstrumental: Bool {
+        if case let .lrclib(record) = payload {
+            return record.instrumental == true
+        }
+        return false
+    }
+}
+
 public protocol LyricsProvider: Sendable {
     var id: LyricsProviderID { get }
     func fetchLyrics(for track: Track) async throws -> LyricsDocument?
+    func searchCandidates(query: String, for track: Track) async throws -> [LyricsSearchCandidate]
+    func fetchCandidate(_ candidate: LyricsSearchCandidate, for track: Track) async throws -> LyricsDocument?
+}
+
+public extension LyricsProvider {
+    func searchCandidates(query: String, for track: Track) async throws -> [LyricsSearchCandidate] {
+        []
+    }
+
+    func fetchCandidate(_ candidate: LyricsSearchCandidate, for track: Track) async throws -> LyricsDocument? {
+        nil
+    }
 }
 
 public enum LyricsProviderError: Error, LocalizedError, Equatable, Sendable {
@@ -69,6 +128,15 @@ public enum LyricsMatcher {
         return collapsed.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
+    /// Transliterates CJK and other non-Latin scripts into lowercase ASCII Latin tokens
+    /// (with script-boundary separation so mixed Hanzi+Kana names stay tokenized cleanly).
+    public static func romanize(_ input: String) -> String {
+        let separated = separateScriptBoundaries(input)
+        let latin = separated.applyingTransform(.toLatin, reverse: false) ?? separated
+        let stripped = latin.applyingTransform(.stripDiacritics, reverse: false) ?? latin
+        return normalize(stripped)
+    }
+
     /// Computes a `[0, 1]` similarity score between two normalized strings, combining
     /// token Jaccard similarity with character bigram Dice similarity for CJK and spaceless strings.
     public static func textSimilarity(_ lhs: String, _ rhs: String) -> Double {
@@ -109,27 +177,49 @@ public enum LyricsMatcher {
         candidateTitle: String,
         candidateArtist: String,
         candidateDuration: TimeInterval?,
-        hasSyncedLyrics: Bool
+        hasSyncedLyrics: Bool,
+        candidateTitleAliases: [String] = [],
+        candidateArtistAliases: [String] = []
     ) -> Double {
-        let rawTitleScore = textSimilarity(track.name, candidateTitle)
-        let cleanTitleScore = textSimilarity(track.cleanedName, candidateTitle)
-        let titleScore = max(rawTitleScore, cleanTitleScore)
+        let trackTitles = deduplicatedNonEmpty([track.name, track.cleanedName, track.strippedSubtitleName])
+        let candidateTitles = deduplicatedNonEmpty([candidateTitle] + candidateTitleAliases)
 
-        let rawArtistScore = textSimilarity(track.artist, candidateArtist)
-        let primaryArtistScore = textSimilarity(track.primaryArtist, candidateArtist)
-        let artistScore = max(rawArtistScore, primaryArtistScore)
+        var titleScore: Double = 0
+        for trackTitle in trackTitles {
+            for candidate in candidateTitles {
+                titleScore = max(titleScore, textSimilarity(trackTitle, candidate))
+                if titleScore >= 1.0 { break }
+            }
+            if titleScore >= 1.0 { break }
+        }
+
+        let trackArtists = deduplicatedNonEmpty([track.artist, track.primaryArtist])
+        let candidateArtists = deduplicatedNonEmpty([candidateArtist] + candidateArtistAliases)
+
+        var artistScore: Double = 0
+        for trackArtist in trackArtists {
+            let trackIsCJK = containsCJK(trackArtist)
+            for candidate in candidateArtists {
+                artistScore = max(artistScore, textSimilarity(trackArtist, candidate))
+                if trackIsCJK != containsCJK(candidate) {
+                    artistScore = max(artistScore, romanizedArtistSimilarity(trackArtist, candidate))
+                }
+                if artistScore >= 1.0 { break }
+            }
+            if artistScore >= 1.0 { break }
+        }
 
         // Require at least modest title overlap so unrelated songs never match.
         guard titleScore >= 0.35 else { return 0 }
 
         // Prevent false-positive same-title different-artist matches unless title and duration
-        // match tightly (preserving cross-script matches such as "Jay Chou" vs "周杰伦").
-        let hasTrackArtist = !normalize(track.artist).isEmpty
-        let hasCandidateArtist = !normalize(candidateArtist).isEmpty
+        // match tightly (preserving cross-script aliases with 3-5s master silence differences).
+        let hasTrackArtist = trackArtists.contains { !normalize($0).isEmpty }
+        let hasCandidateArtist = candidateArtists.contains { !normalize($0).isEmpty }
         if hasTrackArtist && hasCandidateArtist && artistScore < 0.25 {
             let hasTightDurationMatch: Bool
             if let candidateDuration, candidateDuration > 0, track.duration > 0 {
-                hasTightDurationMatch = abs(candidateDuration - track.duration) <= 2.5
+                hasTightDurationMatch = abs(candidateDuration - track.duration) <= 5.5
             } else {
                 hasTightDurationMatch = false
             }
@@ -161,6 +251,211 @@ public enum LyricsMatcher {
         }
 
         return max(0, score)
+    }
+
+    /// Scores a manual-search candidate against the playing track, falling back to relevance
+    /// against the user-entered query when the user searches for an alternate title or artist.
+    public static func scoreManualCandidate(
+        query: String,
+        track: Track,
+        candidateTitle: String,
+        candidateArtist: String,
+        candidateDuration: TimeInterval?,
+        hasSyncedLyrics: Bool,
+        candidateTitleAliases: [String] = [],
+        candidateArtistAliases: [String] = []
+    ) -> Double {
+        let trackScore = scoreCandidate(
+            track: track,
+            candidateTitle: candidateTitle,
+            candidateArtist: candidateArtist,
+            candidateDuration: candidateDuration,
+            hasSyncedLyrics: hasSyncedLyrics,
+            candidateTitleAliases: candidateTitleAliases,
+            candidateArtistAliases: candidateArtistAliases
+        )
+        if trackScore > 0 {
+            return trackScore
+        }
+
+        let combined = [candidateTitle, candidateArtist]
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+            .joined(separator: " ")
+
+        var querySim = max(
+            textSimilarity(query, candidateTitle),
+            textSimilarity(query, combined)
+        )
+        for alias in candidateTitleAliases {
+            querySim = max(querySim, textSimilarity(query, alias))
+        }
+        for alias in candidateArtistAliases {
+            querySim = max(querySim, textSimilarity(query, alias) * 0.85)
+        }
+
+        var score = querySim * 0.40
+        if let candidateDuration, candidateDuration > 0, track.duration > 0 {
+            let delta = abs(candidateDuration - track.duration)
+            if delta <= 5.5 {
+                score += 0.08
+            } else if delta <= 12.0 {
+                score += 0.03
+            }
+        }
+        if hasSyncedLyrics {
+            score += 0.05
+        }
+        return max(0, score)
+    }
+
+    private static func deduplicatedNonEmpty(_ values: [String]) -> [String] {
+        var seen: Set<String> = []
+        var result: [String] = []
+        result.reserveCapacity(values.count)
+        for value in values {
+            let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty && seen.insert(trimmed).inserted {
+                result.append(trimmed)
+            }
+        }
+        return result
+    }
+
+    private static func romanizedArtistSimilarity(_ lhs: String, _ rhs: String) -> Double {
+        let a = romanize(lhs)
+        let b = romanize(rhs)
+        guard !a.isEmpty, !b.isEmpty else { return 0 }
+
+        if a == b { return 1.0 }
+
+        let compactA = a.replacingOccurrences(of: " ", with: "")
+        let compactB = b.replacingOccurrences(of: " ", with: "")
+        if compactA == compactB { return 1.0 }
+
+        var best: Double = 0
+        if min(compactA.count, compactB.count) >= 4
+            && (compactA.contains(compactB) || compactB.contains(compactA))
+        {
+            let ratio = Double(min(compactA.count, compactB.count)) / Double(max(compactA.count, compactB.count))
+            best = max(best, 0.72 + 0.23 * ratio)
+        }
+
+        let tokensA = a.split(separator: " ").map(String.init)
+        let tokensB = b.split(separator: " ").map(String.init)
+        best = max(
+            best,
+            matchedSpanCoverage(
+                sourceTokens: tokensA,
+                targetTokens: tokensB,
+                sourceCompactLength: compactA.count,
+                targetCompactLength: compactB.count
+            )
+        )
+        best = max(
+            best,
+            matchedSpanCoverage(
+                sourceTokens: tokensB,
+                targetTokens: tokensA,
+                sourceCompactLength: compactB.count,
+                targetCompactLength: compactA.count
+            )
+        )
+
+        return best
+    }
+
+    private static func matchedSpanCoverage(
+        sourceTokens: [String],
+        targetTokens: [String],
+        sourceCompactLength: Int,
+        targetCompactLength: Int
+    ) -> Double {
+        guard !sourceTokens.isEmpty, !targetTokens.isEmpty else { return 0 }
+
+        var usedTarget = Array(repeating: false, count: targetTokens.count)
+        var matchedChars = 0
+        var longestSpan = 0
+        var matchedTokenCount = 0
+
+        for token in sourceTokens {
+            guard !token.isEmpty else { continue }
+            var foundRange: Range<Int>?
+
+            outer: for start in 0..<targetTokens.count where !usedTarget[start] {
+                var joined = ""
+                for end in start..<targetTokens.count {
+                    if usedTarget[end] { break }
+                    joined += targetTokens[end]
+                    if joined == token {
+                        foundRange = start..<(end + 1)
+                        break outer
+                    }
+                    if joined.count >= token.count || !token.hasPrefix(joined) {
+                        break
+                    }
+                }
+            }
+
+            if let range = foundRange {
+                for idx in range {
+                    usedTarget[idx] = true
+                }
+                matchedChars += token.count
+                longestSpan = max(longestSpan, token.count)
+                matchedTokenCount += 1
+            }
+        }
+
+        guard matchedChars > 0 else { return 0 }
+
+        if matchedTokenCount == sourceTokens.count
+            && sourceCompactLength >= 4
+            && matchedChars == targetCompactLength
+        {
+            return 0.95
+        }
+
+        if longestSpan >= 4 {
+            let shorterLength = min(sourceCompactLength, targetCompactLength)
+            guard shorterLength > 0 else { return 0 }
+            let charRatio = Double(matchedChars) / Double(shorterLength)
+            if charRatio >= 0.35 {
+                return min(0.85, 0.35 + 0.55 * charRatio)
+            }
+        }
+
+        return 0
+    }
+
+    private static func separateScriptBoundaries(_ input: String) -> String {
+        var result = ""
+        result.reserveCapacity(input.count + 4)
+        var previousGroup = 0
+        for scalar in input.unicodeScalars {
+            let currentGroup = scriptGroup(for: scalar)
+            if previousGroup != 0 && currentGroup != 0 && previousGroup != currentGroup {
+                result.append(" ")
+            }
+            result.unicodeScalars.append(scalar)
+            previousGroup = currentGroup
+        }
+        return result
+    }
+
+    private static func scriptGroup(for scalar: UnicodeScalar) -> Int {
+        switch scalar.value {
+        case 0x3400...0x4DBF, 0x4E00...0x9FFF, 0xF900...0xFAFF, 0x20000...0x2EBEF:
+            return 1 // Han
+        case 0x3040...0x309F, 0x30A0...0x30FF:
+            return 2 // Kana
+        case 0x1100...0x11FF, 0xAC00...0xD7AF:
+            return 3 // Hangul
+        case 0x0041...0x005A, 0x0061...0x007A, 0x00C0...0x024F:
+            return 4 // Latin
+        default:
+            return 0
+        }
     }
 
     private static func containsCJK(_ text: String) -> Bool {
@@ -260,7 +555,7 @@ public actor LyricsService {
     private let cache: LyricsCache
 
     public init(
-        providers: [any LyricsProvider] = [LRCLIBProvider(), NetEaseProvider()],
+        providers: [any LyricsProvider] = [LRCLIBProvider(), NetEaseProvider(), KugouProvider()],
         cache: LyricsCache = LyricsCache()
     ) {
         var map: [LyricsProviderID: any LyricsProvider] = [:]
@@ -342,6 +637,117 @@ public actor LyricsService {
         return LyricsFetchResult(status: .notFound)
     }
 
+    public func searchCandidates(
+        query: String,
+        for track: Track,
+        preference: ProviderPreference
+    ) async -> (candidates: [LyricsSearchCandidate], errorMessage: String?) {
+        let trimmedQuery = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedQuery.isEmpty else {
+            return ([], nil)
+        }
+
+        let orderedIDs = preference.providerOrder
+        var providerResults: [(orderIndex: Int, candidates: [LyricsSearchCandidate])] = []
+        var failures: [(orderIndex: Int, message: String)] = []
+
+        await withTaskGroup(of: (Int, Result<[LyricsSearchCandidate], Error>).self) { group in
+            for (index, providerID) in orderedIDs.enumerated() {
+                guard let provider = providers[providerID] else { continue }
+                group.addTask {
+                    do {
+                        let results = try await provider.searchCandidates(query: trimmedQuery, for: track)
+                        return (index, .success(results))
+                    } catch {
+                        return (index, .failure(error))
+                    }
+                }
+            }
+
+            for await (index, outcome) in group {
+                switch outcome {
+                case let .success(items):
+                    if !items.isEmpty {
+                        providerResults.append((index, items))
+                    }
+                case let .failure(error):
+                    failures.append((index, error.localizedDescription))
+                }
+            }
+        }
+
+        if !providerResults.isEmpty {
+            let maxTotal = 15
+            let perProviderCap = providerResults.count <= 1
+                ? maxTotal
+                : max(6, maxTotal / providerResults.count)
+
+            var seenIDs: Set<String> = []
+            var combined: [(orderIndex: Int, candidate: LyricsSearchCandidate)] = []
+
+            for entry in providerResults.sorted(by: { $0.orderIndex < $1.orderIndex }) {
+                let sortedProviderCandidates = entry.candidates.sorted { lhs, rhs in
+                    let lhsRank = Self.syncedCandidatePriority(lhs.hasSyncedLyrics)
+                    let rhsRank = Self.syncedCandidatePriority(rhs.hasSyncedLyrics)
+                    if lhsRank != rhsRank {
+                        return lhsRank < rhsRank
+                    }
+                    return lhs.score > rhs.score
+                }
+                var added = 0
+                for candidate in sortedProviderCandidates {
+                    guard seenIDs.insert(candidate.id).inserted else { continue }
+                    combined.append((entry.orderIndex, candidate))
+                    added += 1
+                    if added >= perProviderCap { break }
+                }
+            }
+
+            let ranked = combined.sorted { lhs, rhs in
+                let lhsRank = Self.syncedCandidatePriority(lhs.candidate.hasSyncedLyrics)
+                let rhsRank = Self.syncedCandidatePriority(rhs.candidate.hasSyncedLyrics)
+                if lhsRank != rhsRank {
+                    return lhsRank < rhsRank
+                }
+                if lhs.candidate.score != rhs.candidate.score {
+                    return lhs.candidate.score > rhs.candidate.score
+                }
+                return lhs.orderIndex < rhs.orderIndex
+            }
+            return (Array(ranked.prefix(maxTotal).map(\.candidate)), nil)
+        }
+
+        if !failures.isEmpty {
+            let message = failures
+                .sorted { $0.orderIndex < $1.orderIndex }
+                .map(\.message)
+                .joined(separator: "; ")
+            return ([], message)
+        }
+
+        return ([], nil)
+    }
+
+    public func selectCandidate(
+        _ candidate: LyricsSearchCandidate,
+        for track: Track
+    ) async throws -> LyricsDocument {
+        var resolved: LyricsDocument?
+        if let provider = providers[candidate.provider] {
+            resolved = try await provider.fetchCandidate(candidate, for: track)
+        }
+        if resolved == nil, case let .lrclib(record) = candidate.payload {
+            resolved = LRCLIBProvider.convertRecord(record, for: track)
+        }
+        guard let document = resolved else {
+            throw LyricsProviderError.invalidResponse(provider: candidate.provider)
+        }
+
+        let userSelected = document.markingUserSelected(true)
+        await cache.saveLyrics(userSelected, for: track)
+        return userSelected
+    }
+
     public func loadUserOffset(for track: Track) async -> TimeInterval {
         await cache.loadOffset(for: track)
     }
@@ -363,6 +769,14 @@ public actor LyricsService {
         case .synced: return 0
         case .instrumental: return 1
         case .plain: return 2
+        }
+    }
+
+    private static func syncedCandidatePriority(_ hasSynced: Bool?) -> Int {
+        switch hasSynced {
+        case .some(true): return 0
+        case .none: return 1
+        case .some(false): return 2
         }
     }
 }

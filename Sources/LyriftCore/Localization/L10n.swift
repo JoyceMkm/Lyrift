@@ -52,6 +52,14 @@ public enum L10n {
         return try body()
     }
 
+    // MARK: - Lyrics Providers
+
+    public enum Providers {
+        public static var lrclib: String { "LRCLIB" }
+        public static var netease: String { text(en: "NetEase Music", zhHans: "网易云音乐") }
+        public static var kugou: String { text(en: "Kugou", zhHans: "酷狗音乐") }
+    }
+
     // MARK: - Core Models
 
     public enum Models {
@@ -65,8 +73,9 @@ public enum L10n {
         public static var textEffectSoftShadow: String { text(en: "Soft Shadow", zhHans: "轻阴影") }
         public static var textEffectCrispOutline: String { text(en: "Outline", zhHans: "细描边") }
 
-        public static var providerAuto: String { text(en: "Auto (LRCLIB First)", zhHans: "自动（LRCLIB 优先）") }
+        public static var providerAuto: String { Settings.providerAuto }
         public static var providerNetEaseFirst: String { text(en: "NetEase First", zhHans: "网易云优先") }
+        public static var providerKugouFirst: String { Settings.providerKugouFirst }
         public static var providerLRCLIBOnly: String { text(en: "LRCLIB Only", zhHans: "仅 LRCLIB") }
 
         public static var fontRounded: String { text(en: "Rounded", zhHans: "圆体") }
@@ -86,8 +95,9 @@ public enum L10n {
         public static var colorSkyBlue: String { text(en: "Sky Blue", zhHans: "天蓝") }
         public static var colorSoftPink: String { text(en: "Soft Pink", zhHans: "浅粉") }
 
-        public static var providerLRCLIBName: String { "LRCLIB" }
-        public static var providerNetEaseName: String { text(en: "NetEase Music", zhHans: "网易云音乐") }
+        public static var providerLRCLIBName: String { Providers.lrclib }
+        public static var providerNetEaseName: String { Providers.netease }
+        public static var providerKugouName: String { Providers.kugou }
     }
 
     // MARK: - Style Presets
@@ -507,6 +517,8 @@ public enum L10n {
 
         public static var sectionLyrics: String { text(en: "Lyrics", zhHans: "词库") }
         public static var lyricsSource: String { text(en: "Source", zhHans: "歌词源") }
+        public static var providerAuto: String { text(en: "Auto (Multi-Source)", zhHans: "自动（多词库）") }
+        public static var providerKugouFirst: String { text(en: "Kugou First", zhHans: "酷狗优先") }
         public static var localCache: String { text(en: "Local Cache", zhHans: "本地缓存") }
         public static func cachedTrackCount(_ count: Int) -> String {
             text(
@@ -573,5 +585,22 @@ public enum L10n {
         }
         public static var sectionAboutUpdate: String { text(en: "Software Update", zhHans: "软件更新") }
         public static var checkNow: String { text(en: "Check Now", zhHans: "立即检查") }
+    }
+
+    // MARK: - Manual Lyrics Picker UI
+
+    public enum LyricsPicker {
+        public static var buttonHelp: String { text(en: "Search Lyrics Manually", zhHans: "手动搜索歌词") }
+        public static var title: String { text(en: "Choose Lyrics", zhHans: "选择歌词") }
+        public static var searchPlaceholder: String { text(en: "Song title or artist…", zhHans: "输入歌名或歌手…") }
+        public static var searchButton: String { text(en: "Search", zhHans: "搜索") }
+        public static var searching: String { text(en: "Searching lyrics…", zhHans: "正在搜索歌词…") }
+        public static var noResults: String { text(en: "No matching lyrics found", zhHans: "未找到匹配的歌词") }
+        public static var syncedBadge: String { text(en: "Synced", zhHans: "同步") }
+        public static var plainBadge: String { text(en: "Plain", zhHans: "纯文本") }
+        public static var instrumentalBadge: String { text(en: "Instrumental", zhHans: "纯音乐") }
+        public static var currentBadge: String { text(en: "Current", zhHans: "当前") }
+        public static var close: String { text(en: "Close", zhHans: "关闭") }
+        public static var applyError: String { text(en: "Couldn't load the selected lyrics.", zhHans: "加载所选歌词失败。") }
     }
 }
