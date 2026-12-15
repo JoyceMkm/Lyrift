@@ -153,21 +153,21 @@ swift test
   By default, `scripts/build-app.sh` and `scripts/build-release.sh` use ad-hoc signing (`CODESIGN_IDENTITY="-"`). To keep macOS TCC Automation permissions intact across rebuilds and updates — or to distribute publicly with Hardened Runtime (`--options runtime --timestamp`) — set `CODESIGN_IDENTITY` to a persistent local self-signed Code Signing certificate (created in Keychain Access) or an Apple **`Developer ID Application: ...`** certificate:
   ```bash
   CODESIGN_IDENTITY="Developer ID Application: Your Name (TEAMID)" \
-    ./scripts/build-release.sh 0.3.0 arm64
+    ./scripts/build-release.sh 0.4.0 arm64
   ```
   Both scripts enforce `codesign --verify --deep --strict` before completing.
 - **Ed25519 Release Signatures (`LYRIFT_ED25519_PRIVATE_KEY_FILE`)**:
   To generate a companion `.dmg.sig` signature (signing the raw 32-byte SHA-256 digest of the DMG using CryptoKit Ed25519), provide a 32-byte raw key, Base64-encoded 32-byte seed, or RFC 8410 PKCS#8 PEM file:
   ```bash
   LYRIFT_ED25519_PRIVATE_KEY_FILE="/path/to/lyrift-ed25519.pem" \
-    ./scripts/build-release.sh 0.3.0 arm64
+    ./scripts/build-release.sh 0.4.0 arm64
   ```
   *(In CI environments, `LYRIFT_ED25519_PRIVATE_KEY` is also accepted directly as an environment secret.)*
 
 ### GitHub Actions CI & Release Workflows
 
 - **CI (`.github/workflows/ci.yml`)**: Runs `swift build` and `swift test` on `macos-15` for every push to `main` and every pull request.
-- **Release (`.github/workflows/release.yml`)**: Triggered on pushing a `v*` tag (e.g. `v0.3.0`). Runs `swift test`, invokes `./scripts/build-release.sh "$VERSION" arm64` using optional `CODESIGN_IDENTITY` and `LYRIFT_ED25519_PRIVATE_KEY` repository secrets, and publishes the `.dmg`, `.dmg.sha256`, and optional `.dmg.sig` assets to GitHub Releases (automatically marking tags containing `-` as prereleases).
+- **Release (`.github/workflows/release.yml`)**: Triggered on pushing a `v*` tag (e.g. `v0.4.0`). Runs `swift test`, invokes `./scripts/build-release.sh "$VERSION" arm64` using optional `CODESIGN_IDENTITY` and `LYRIFT_ED25519_PRIVATE_KEY` repository secrets, and publishes the `.dmg`, `.dmg.sha256`, and optional `.dmg.sig` assets to GitHub Releases (automatically marking tags containing `-` as prereleases).
 
 ---
 

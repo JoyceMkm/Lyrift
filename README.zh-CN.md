@@ -153,21 +153,21 @@ swift test
   `scripts/build-app.sh` 与 `scripts/build-release.sh` 默认使用 ad-hoc 签名（`CODESIGN_IDENTITY="-"`）。若要跨更新保留 macOS TCC 自动化权限，或开启 Hardened Runtime（`--options runtime --timestamp`）用于公开发布，可将其设为钥匙串中的本地持久签名证书或 Apple **`Developer ID Application: ...`** 证书：
   ```bash
   CODESIGN_IDENTITY="Developer ID Application: Your Name (TEAMID)" \
-    ./scripts/build-release.sh 0.3.0 arm64
+    ./scripts/build-release.sh 0.4.0 arm64
   ```
   两个脚本在完成前都会执行严格的 `codesign --verify --deep --strict` 校验。
 - **Ed25519 发布签名（`LYRIFT_ED25519_PRIVATE_KEY_FILE`）**：
   如需为 DMG 生成配套 `.dmg.sig`（使用 CryptoKit Ed25519 对 DMG 原始 32 字节 SHA-256 摘要签名），传入 32 字节原始密钥文件、Base64 编码的 32 字节种子文件或 RFC 8410 PKCS#8 PEM 文件路径即可：
   ```bash
   LYRIFT_ED25519_PRIVATE_KEY_FILE="/path/to/lyrift-ed25519.pem" \
-    ./scripts/build-release.sh 0.3.0 arm64
+    ./scripts/build-release.sh 0.4.0 arm64
   ```
   （在 CI 环境中也可直接通过 `LYRIFT_ED25519_PRIVATE_KEY` 环境变量/Secret 传入。）
 
 ### GitHub Actions CI 与自动发布工作流
 
 - **持续集成（`.github/workflows/ci.yml`）**：每次推送到 `main` 或发起 Pull Request 时，在 `macos-15` 运行 `swift build` 与 `swift test`。
-- **自动发布（`.github/workflows/release.yml`）**：推送 `v*` 标签（如 `v0.3.0`）时触发，自动运行 `swift test`，使用可选仓库密钥 `CODESIGN_IDENTITY` 与 `LYRIFT_ED25519_PRIVATE_KEY` 调用 `./scripts/build-release.sh "$VERSION" arm64`，并将 `.dmg`、`.dmg.sha256` 及可选 `.dmg.sig` 发布至 GitHub Releases（包含 `-` 的标签自动标记为预发布版）。
+- **自动发布（`.github/workflows/release.yml`）**：推送 `v*` 标签（如 `v0.4.0`）时触发，自动运行 `swift test`，使用可选仓库密钥 `CODESIGN_IDENTITY` 与 `LYRIFT_ED25519_PRIVATE_KEY` 调用 `./scripts/build-release.sh "$VERSION" arm64`，并将 `.dmg`、`.dmg.sha256` 及可选 `.dmg.sig` 发布至 GitHub Releases（包含 `-` 的标签自动标记为预发布版）。
 
 ---
 
