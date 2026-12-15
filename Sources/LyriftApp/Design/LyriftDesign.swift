@@ -1,5 +1,6 @@
 import AppKit
 import LyriftCore
+import QuartzCore
 import SwiftUI
 
 // MARK: - Motion Tokens
@@ -63,6 +64,456 @@ public struct LyriftVisualEffectView: NSViewRepresentable {
         if view.state != state { view.state = state }
         if view.isEmphasized != isEmphasized { view.isEmphasized = isEmphasized }
         view.allowsWindowDrag = allowsWindowDrag
+    }
+}
+
+// MARK: - Host Window Visibility Observer
+
+/// Zero-size AppKit observer that tracks whether the enclosing `NSWindow` is actually visible
+/// on screen (`window.isVisible && !window.isMiniaturized && window.occlusionState.contains(.visible)`).
+///
+/// Crucial for `MenuBarExtra(.window)`, which hides by calling `orderOut` without destroying its
+/// SwiftUI view hierarchy: gating `TimelineView`s on this visibility eliminates 100% of background
+/// animation CPU & timer wakeups while the popover is closed.
+public struct LyriftWindowVisibilityObserver: NSViewRepresentable {
+    public let onVisibilityChange: @MainActor (Bool) -> Void
+
+    public init(onVisibilityChange: @escaping @MainActor (Bool) -> Void) {
+        self.onVisibilityChange = onVisibilityChange
+    }
+
+    private final class ObserverTokenBag: @unchecked Sendable {
+        private let lock = NSLock()
+        private var visibilityObservation: NSKeyValueObservation?
+        private var notificationTokens: [NSObjectProtocol] = []
+
+        func replace(
+            visibilityObservation: NSKeyValueObservation?,
+            notificationTokens: [NSObjectProtocol]
+        ) {
+            lock.lock()
+            let previousObservation = self.visibilityObservation
+            let previousTokens = self.notificationTokens
+            self.visibilityObservation = visibilityObservation
+            self.notificationTokens = notificationTokens
+            lock.unlock()
+
+            previousObservation?.invalidate()
+            for token in previousTokens {
+                NotificationCenter.default.removeObserver(token)
+            }
+        }
+
+        func invalidateAll() {
+            replace(visibilityObservation: nil, notificationTokens: [])
+        }
+
+        deinit {
+            invalidateAll()
+        }
+    }
+
+    public final class ObserverView: NSView {
+        var onVisibilityChange: (@MainActor (Bool) -> Void)?
+
+        private let tokenBag = ObserverTokenBag()
+        private weak var observedWindow: NSWindow?
+        private var evaluationTask: Task<Void, Never>?
+        private var lastReportedVisibility: Bool?
+        private var isPendingClose = false
+        private var isTornDown = false
+
+        public override var intrinsicContentSize: NSSize { .zero }
+
+        public override func hitTest(_ point: NSPoint) -> NSView? { nil }
+
+        public override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            syncObservedWindowIfNeeded(forceEvaluate: true)
+        }
+
+        func syncObservedWindowIfNeeded(forceEvaluate: Bool = false) {
+            guard !isTornDown else { return }
+            let currentWindow = window
+            if currentWindow !== observedWindow {
+                attach(to: currentWindow)
+                scheduleVisibilityEvaluation()
+            } else if forceEvaluate {
+                scheduleVisibilityEvaluation()
+            }
+        }
+
+        func tearDown() {
+            isTornDown = true
+            evaluationTask?.cancel()
+            evaluationTask = nil
+            tokenBag.invalidateAll()
+            observedWindow = nil
+            onVisibilityChange = nil
+        }
+
+        deinit {
+            tokenBag.invalidateAll()
+        }
+
+        private func attach(to newWindow: NSWindow?) {
+            tokenBag.invalidateAll()
+            observedWindow = newWindow
+            isPendingClose = false
+
+            guard let newWindow else { return }
+
+            let kvo = newWindow.observe(\.isVisible, options: [.new]) { [weak self] _, change in
+                let isNowVisible = change.newValue == true
+                Task { @MainActor [weak self] in
+                    guard let self, !self.isTornDown else { return }
+                    if isNowVisible {
+                        self.isPendingClose = false
+                    }
+                    self.scheduleVisibilityEvaluation()
+                }
+            }
+
+            let center = NotificationCenter.default
+            let notificationConfigs: [(Notification.Name, Bool, Bool)] = [
+                // (name, marksPendingClose, clearsPendingCloseWhenVisible)
+                (NSWindow.didChangeOcclusionStateNotification, false, true),
+                (NSWindow.didBecomeKeyNotification, false, true),
+                (NSWindow.didResignKeyNotification, false, false),
+                (NSWindow.willCloseNotification, true, false),
+                (NSWindow.didMiniaturizeNotification, false, false),
+                (NSWindow.didDeminiaturizeNotification, false, true)
+            ]
+
+            let tokens: [NSObjectProtocol] = notificationConfigs.map { name, marksClose, clearsClose in
+                center.addObserver(forName: name, object: newWindow, queue: .main) { [weak self] _ in
+                    MainActor.assumeIsolated {
+                        guard let self, !self.isTornDown else { return }
+                        if marksClose {
+                            self.isPendingClose = true
+                        } else if clearsClose,
+                                  let win = self.observedWindow,
+                                  win.isVisible && !win.isMiniaturized
+                        {
+                            self.isPendingClose = false
+                        }
+                        self.scheduleVisibilityEvaluation()
+                    }
+                }
+            }
+
+            tokenBag.replace(visibilityObservation: kvo, notificationTokens: tokens)
+        }
+
+        private func scheduleVisibilityEvaluation() {
+            guard !isTornDown else { return }
+            evaluationTask?.cancel()
+            evaluationTask = Task { @MainActor [weak self] in
+                guard let self, !Task.isCancelled, !self.isTornDown else { return }
+                self.evaluationTask = nil
+                let isVisible = self.computeCurrentVisibility()
+                if self.lastReportedVisibility != isVisible {
+                    self.lastReportedVisibility = isVisible
+                    self.onVisibilityChange?(isVisible)
+                }
+            }
+        }
+
+        private func computeCurrentVisibility() -> Bool {
+            guard !isPendingClose, let window = observedWindow else { return false }
+            return window.isVisible
+                && !window.isMiniaturized
+                && window.occlusionState.contains(.visible)
+        }
+    }
+
+    public func makeNSView(context: Context) -> ObserverView {
+        let view = ObserverView(frame: .zero)
+        view.onVisibilityChange = onVisibilityChange
+        return view
+    }
+
+    public func updateNSView(_ nsView: ObserverView, context: Context) {
+        nsView.onVisibilityChange = onVisibilityChange
+        nsView.syncObservedWindowIfNeeded()
+    }
+
+    public static func dismantleNSView(_ nsView: ObserverView, coordinator: ()) {
+        nsView.tearDown()
+    }
+}
+
+// MARK: - Outer-Only CoreAnimation Elevation Shadow
+
+/// Lightweight AppKit/CoreAnimation outer-only drop shadow using a single `CALayer` with a
+/// rounded-rect `shadowPath` masked by an `evenOdd` `CAShapeLayer` interior cutout.
+///
+/// Rebuilds paths strictly inside `layout()` when geometry changes — avoiding SwiftUI
+/// `.compositingGroup()` + `.blendMode(.destinationOut)` offscreen rasterization passes and
+/// keeping translucent `.behindWindow` glass surfaces 100% free of interior darkening.
+public struct LyriftOuterShadowView: NSViewRepresentable {
+    /// Explicit corner radius, or `nil` to render a full pill capsule (`min(w, h) / 2`).
+    public let cornerRadius: CGFloat?
+    public let color: Color
+    public let radius: CGFloat
+    public let y: CGFloat
+    /// Optional inset when the caller expands this view's frame outward via `.padding(-inset)`
+    /// so the entire shadow bleed stays strictly inside `bounds`.
+    public let contentInset: CGFloat
+
+    public init(
+        cornerRadius: CGFloat? = nil,
+        color: Color,
+        radius: CGFloat,
+        y: CGFloat = 0,
+        contentInset: CGFloat = 0
+    ) {
+        self.cornerRadius = cornerRadius
+        self.color = color
+        self.radius = radius
+        self.y = y
+        self.contentInset = contentInset
+    }
+
+    public static func recommendedBleed(radius: CGFloat, y: CGFloat) -> CGFloat {
+        ceil(radius * 2.5 + abs(y) + 6)
+    }
+
+    public final class OuterShadowNSView: NSView {
+        private struct LayoutSignature: Equatable {
+            let bounds: CGRect
+            let cornerRadius: CGFloat?
+            let shadowRadius: CGFloat
+            let offsetY: CGFloat
+            let contentInset: CGFloat
+            let backingScale: CGFloat
+        }
+
+        private struct StyleSignature: Equatable {
+            let red: CGFloat
+            let green: CGFloat
+            let blue: CGFloat
+            let alpha: CGFloat
+            let shadowRadius: CGFloat
+            let offsetY: CGFloat
+        }
+
+        private let shadowLayer = CALayer()
+        private let cutoutMaskLayer = CAShapeLayer()
+
+        private var cornerRadius: CGFloat?
+        private var color: Color = .clear
+        private var shadowRadius: CGFloat = 0
+        private var offsetY: CGFloat = 0
+        private var contentInset: CGFloat = 0
+
+        private var lastLayoutSignature: LayoutSignature?
+        private var lastStyleSignature: StyleSignature?
+
+        public override var isOpaque: Bool { false }
+
+        public override init(frame frameRect: NSRect) {
+            super.init(frame: frameRect)
+            configureLayers()
+        }
+
+        @available(*, unavailable)
+        required init?(coder: NSCoder) {
+            fatalError("init(coder:) has not been implemented")
+        }
+
+        public override func hitTest(_ point: NSPoint) -> NSView? { nil }
+
+        public override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            needsLayout = true
+        }
+
+        public override func viewDidChangeBackingProperties() {
+            super.viewDidChangeBackingProperties()
+            needsLayout = true
+        }
+
+        public override func viewDidChangeEffectiveAppearance() {
+            super.viewDidChangeEffectiveAppearance()
+            applyStyleIfNeeded(force: true)
+        }
+
+        func configure(
+            cornerRadius: CGFloat?,
+            color: Color,
+            radius: CGFloat,
+            y: CGFloat,
+            contentInset: CGFloat
+        ) {
+            let geometryChanged = self.cornerRadius != cornerRadius
+                || self.shadowRadius != radius
+                || self.offsetY != y
+                || self.contentInset != contentInset
+
+            self.cornerRadius = cornerRadius
+            self.color = color
+            self.shadowRadius = radius
+            self.offsetY = y
+            self.contentInset = contentInset
+
+            applyStyleIfNeeded(force: false)
+            if geometryChanged {
+                needsLayout = true
+            }
+        }
+
+        public override func layout() {
+            super.layout()
+
+            let scale = window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2.0
+            let signature = LayoutSignature(
+                bounds: bounds,
+                cornerRadius: cornerRadius,
+                shadowRadius: shadowRadius,
+                offsetY: offsetY,
+                contentInset: contentInset,
+                backingScale: scale
+            )
+            guard signature != lastLayoutSignature else { return }
+            lastLayoutSignature = signature
+
+            let pillBounds: CGRect
+            let shadowFrame: CGRect
+            let pillInShadow: CGRect
+
+            if contentInset > 0 {
+                pillBounds = bounds.insetBy(dx: contentInset, dy: contentInset)
+                shadowFrame = bounds
+                pillInShadow = CGRect(
+                    x: contentInset,
+                    y: contentInset,
+                    width: pillBounds.width,
+                    height: pillBounds.height
+                )
+            } else {
+                let bleed = LyriftOuterShadowView.recommendedBleed(radius: shadowRadius, y: offsetY)
+                pillBounds = bounds
+                shadowFrame = bounds.insetBy(dx: -bleed, dy: -bleed)
+                pillInShadow = CGRect(x: bleed, y: bleed, width: bounds.width, height: bounds.height)
+            }
+
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+
+            if let hostLayer = layer {
+                hostLayer.masksToBounds = false
+                hostLayer.contentsScale = scale
+                if shadowLayer.superlayer !== hostLayer {
+                    hostLayer.addSublayer(shadowLayer)
+                }
+            }
+            shadowLayer.contentsScale = scale
+            cutoutMaskLayer.contentsScale = scale
+
+            guard pillBounds.width > 0.5, pillBounds.height > 0.5 else {
+                shadowLayer.shadowPath = nil
+                cutoutMaskLayer.path = nil
+                CATransaction.commit()
+                return
+            }
+
+            let maxRadius = min(pillInShadow.width, pillInShadow.height) * 0.5
+            let resolvedRadius = min(maxRadius, max(0, cornerRadius ?? maxRadius))
+            let pillPath = CGPath(
+                roundedRect: pillInShadow,
+                cornerWidth: resolvedRadius,
+                cornerHeight: resolvedRadius,
+                transform: nil
+            )
+
+            shadowLayer.frame = shadowFrame
+            shadowLayer.shadowPath = pillPath
+
+            cutoutMaskLayer.frame = shadowLayer.bounds
+            let maskPath = CGMutablePath()
+            maskPath.addRect(shadowLayer.bounds)
+            maskPath.addPath(pillPath)
+            cutoutMaskLayer.path = maskPath
+
+            CATransaction.commit()
+        }
+
+        private func configureLayers() {
+            wantsLayer = true
+            layerContentsRedrawPolicy = .never
+            clipsToBounds = false
+            layer?.masksToBounds = false
+            layer?.backgroundColor = nil
+
+            shadowLayer.masksToBounds = false
+            shadowLayer.backgroundColor = nil
+
+            cutoutMaskLayer.fillRule = .evenOdd
+            cutoutMaskLayer.fillColor = NSColor.black.cgColor
+            shadowLayer.mask = cutoutMaskLayer
+
+            layer?.addSublayer(shadowLayer)
+        }
+
+        private func applyStyleIfNeeded(force: Bool) {
+            var resolved = NSColor(color)
+            effectiveAppearance.performAsCurrentDrawingAppearance {
+                resolved = NSColor(color).usingColorSpace(.sRGB) ?? NSColor(color)
+            }
+
+            var r: CGFloat = 0
+            var g: CGFloat = 0
+            var b: CGFloat = 0
+            var a: CGFloat = 0
+            if let srgb = resolved.usingColorSpace(.sRGB) {
+                srgb.getRed(&r, green: &g, blue: &b, alpha: &a)
+            } else {
+                a = resolved.alphaComponent
+            }
+
+            let styleSignature = StyleSignature(
+                red: r,
+                green: g,
+                blue: b,
+                alpha: a,
+                shadowRadius: shadowRadius,
+                offsetY: offsetY
+            )
+            guard force || styleSignature != lastStyleSignature else { return }
+            lastStyleSignature = styleSignature
+
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            shadowLayer.shadowColor = CGColor(red: r, green: g, blue: b, alpha: 1.0)
+            shadowLayer.shadowOpacity = Float(max(0, min(1, a)))
+            shadowLayer.shadowRadius = shadowRadius
+            // Non-flipped macOS CALayer: negative height shifts the shadow downward.
+            shadowLayer.shadowOffset = CGSize(width: 0, height: -offsetY)
+            CATransaction.commit()
+        }
+    }
+
+    public func makeNSView(context: Context) -> OuterShadowNSView {
+        let view = OuterShadowNSView(frame: .zero)
+        view.configure(
+            cornerRadius: cornerRadius,
+            color: color,
+            radius: radius,
+            y: y,
+            contentInset: contentInset
+        )
+        return view
+    }
+
+    public func updateNSView(_ nsView: OuterShadowNSView, context: Context) {
+        nsView.configure(
+            cornerRadius: cornerRadius,
+            color: color,
+            radius: radius,
+            y: y,
+            contentInset: contentInset
+        )
     }
 }
 
@@ -213,20 +664,15 @@ public struct LyriftOpticalTextEffect: ViewModifier {
                     y: 2.0
                 )
         case .crispOutline:
-            let d: CGFloat = isSecondary ? 0.7 : 0.9
-            let diag: CGFloat = d * 0.7071
+            let d: CGFloat = isSecondary ? 0.65 : 0.85
             content
                 .background {
                     let silhouette = Color.black.mask(content)
                     ZStack {
-                        silhouette.offset(x: d, y: 0)
-                        silhouette.offset(x: -d, y: 0)
-                        silhouette.offset(x: 0, y: d)
-                        silhouette.offset(x: 0, y: -d)
-                        silhouette.offset(x: diag, y: diag)
-                        silhouette.offset(x: -diag, y: diag)
-                        silhouette.offset(x: diag, y: -diag)
-                        silhouette.offset(x: -diag, y: -diag)
+                        silhouette.offset(x: d, y: d)
+                        silhouette.offset(x: -d, y: d)
+                        silhouette.offset(x: d, y: -d)
+                        silhouette.offset(x: -d, y: -d)
                     }
                     .compositingGroup()
                     .opacity(isSecondary ? 0.64 : 0.78)
@@ -723,10 +1169,11 @@ public struct LyriftSegmentedPill<Selection: Hashable>: View {
 
 // MARK: - Zero-Idle-CPU Animated Equalizer Bars
 
-/// 3 vertical rounded bars that gently animate ONLY while `isPlaying == true` and Reduce Motion is off.
-/// Uses zero timers or CPU wakeups when paused, stopped, or when the enclosing view is dismissed.
+/// 3 vertical rounded bars that gently animate ONLY while `isPlaying == true`, `isActive == true`,
+/// and Reduce Motion is off. Uses zero timers or CPU wakeups when paused, stopped, or hidden.
 public struct AnimatedEqualizerBars: View {
     public let isPlaying: Bool
+    public let isActive: Bool
     public let color: Color
     public let size: CGFloat
 
@@ -735,20 +1182,22 @@ public struct AnimatedEqualizerBars: View {
     public init(
         isPlaying: Bool,
         color: Color = .green,
-        size: CGFloat = 12
+        size: CGFloat = 12,
+        isActive: Bool = true
     ) {
         self.isPlaying = isPlaying
+        self.isActive = isActive
         self.color = color
         self.size = size
     }
 
     public var body: some View {
-        if isPlaying && !reduceMotion {
-            TimelineView(.periodic(from: .now, by: 0.16)) { context in
+        if isPlaying && isActive && !reduceMotion {
+            TimelineView(.periodic(from: .now, by: 0.25)) { context in
                 let t = context.date.timeIntervalSinceReferenceDate
                 let levels = Self.barLevels(at: t)
                 barsView(levels: levels, active: true)
-                    .animation(.easeInOut(duration: 0.16), value: levels)
+                    .animation(.easeInOut(duration: 0.25), value: levels)
             }
         } else if isPlaying {
             barsView(levels: [0.52, 0.94, 0.68], active: true)
@@ -783,9 +1232,11 @@ public struct AnimatedEqualizerBars: View {
 // MARK: - Playback Progress Micro Bar
 
 /// Thin `2.5pt` rounded progress bar with optional `monospacedDigit` elapsed/total time labels.
-/// Mounts a `TimelineView` ONLY while `snapshot.status == .playing` so paused/dismissed states use zero CPU.
+/// Mounts a `TimelineView` ONLY while `snapshot.status == .playing && isActive && duration > 0`
+/// so paused, stopped, and hidden states use zero CPU and zero wakeups.
 public struct PlaybackProgressMicroBar: View {
     public let snapshot: PlaybackSnapshot
+    public let isActive: Bool
     public let showTimeLabels: Bool
     public let barHeight: CGFloat
     public let tint: Color
@@ -794,9 +1245,11 @@ public struct PlaybackProgressMicroBar: View {
         snapshot: PlaybackSnapshot,
         showTimeLabels: Bool = true,
         barHeight: CGFloat = 2.5,
-        tint: Color = .accentColor
+        tint: Color = .accentColor,
+        isActive: Bool = true
     ) {
         self.snapshot = snapshot
+        self.isActive = isActive
         self.showTimeLabels = showTimeLabels
         self.barHeight = barHeight
         self.tint = tint
@@ -807,8 +1260,8 @@ public struct PlaybackProgressMicroBar: View {
     }
 
     public var body: some View {
-        if snapshot.status == .playing && duration > 0 {
-            TimelineView(.periodic(from: .now, by: 0.5)) { context in
+        if snapshot.status == .playing && isActive && duration > 0 {
+            TimelineView(.periodic(from: .now, by: 1.0)) { context in
                 progressContent(position: snapshot.interpolatedPosition(at: context.date))
             }
         } else {
