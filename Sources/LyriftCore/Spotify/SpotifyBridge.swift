@@ -315,27 +315,37 @@ public final class AppleEventSpotifyBridge: SpotifyBridgeProtocol, Sendable {
     /// Reads `player position` and timestamps it at the midpoint of the Apple Event round trip,
     /// where the value was most likely sampled. Timestamping after the reply would make lyrics
     /// lag by the whole reply latency. A slow reply (Spotify's main thread was busy) is sampled
-    /// once more and the tighter of the two readings is kept.
-    private func samplePosition(pid: pid_t) throws -> (position: TimeInterval, capturedAt: Date, uncertainty: TimeInterval) {
-        var best: (position: TimeInterval, capturedAt: Date, uncertainty: TimeInterval)?
-        for _ in 0..<2 {
-            let sentAt = clock()
-            let raw = doubleValue(from: try client.getProperty(.playerPosition, targetPID: pid, timeout: timeout))
-            let roundTrip = max(0, clock().timeIntervalSince(sentAt))
-            let sample = (
-                position: raw.isFinite ? max(0, raw) : 0,
-                capturedAt: sentAt.addingTimeInterval(roundTrip / 2),
-                uncertainty: roundTrip / 2
-            )
-            if best.map({ sample.uncertainty < $0.uncertainty }) ?? true {
-                best = sample
-            }
-            if roundTrip <= Self.slowPositionReadThreshold {
-                break
-            }
+    /// once more and the tighter of the two readings is kept; if that re-read fails, the first
+    /// reading is still used rather than failing the whole snapshot.
+    private func samplePosition(pid: pid_t) throws -> PositionSample {
+        let first = try readPosition(pid: pid)
+        guard first.uncertainty * 2 > Self.slowPositionReadThreshold else {
+            return first
         }
-        // The loop always runs at least once.
-        return best!
+        do {
+            let second = try readPosition(pid: pid)
+            return second.uncertainty < first.uncertainty ? second : first
+        } catch {
+            Self.logger.notice("Position re-read failed; keeping the first sample: \(error.localizedDescription, privacy: .public)")
+            return first
+        }
+    }
+
+    private struct PositionSample {
+        let position: TimeInterval
+        let capturedAt: Date
+        let uncertainty: TimeInterval
+    }
+
+    private func readPosition(pid: pid_t) throws -> PositionSample {
+        let sentAt = clock()
+        let raw = doubleValue(from: try client.getProperty(.playerPosition, targetPID: pid, timeout: timeout))
+        let roundTrip = max(0, clock().timeIntervalSince(sentAt))
+        return PositionSample(
+            position: raw.isFinite ? max(0, raw) : 0,
+            capturedAt: sentAt.addingTimeInterval(roundTrip / 2),
+            uncertainty: roundTrip / 2
+        )
     }
 
     public func playPause() async throws {

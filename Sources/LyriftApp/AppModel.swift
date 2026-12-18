@@ -246,6 +246,9 @@ public final class AppModel {
     private var inFlightUpdateCheck: UpdateCheckRequest?
     private var updateCheckCounter: UInt64 = 0
     private var candidateSearchGeneration: UInt64 = 0
+    /// The most recent manual lyrics choice; each new choice waits for it so choices are saved and
+    /// shown in click order, even when the picker was closed and reopened in between.
+    private var latestCandidateApply: Task<Bool, Never>?
     private var offsetRevision: UInt64 = 0
     private var hasResolvedOffsetForActiveTrack = false
     private var lastNetworkSatisfied: Bool?
@@ -517,13 +520,43 @@ public final class AppModel {
             return false
         }
 
-        let expectedTrackKey = track.cacheKey
-        let expectedGeneration = candidateSearchGeneration
-        let capturedOffsetRevision = offsetRevision
-        let shouldLoadSavedOffset = !hasResolvedOffsetForActiveTrack
-
         applyingCandidateID = candidate.id
         candidateSearchError = nil
+
+        let context = CandidateApplyContext(
+            track: track,
+            searchGeneration: candidateSearchGeneration,
+            offsetRevision: offsetRevision,
+            shouldLoadSavedOffset: !hasResolvedOffsetForActiveTrack
+        )
+        let previousApply = latestCandidateApply
+        let apply = Task { [weak self] () -> Bool in
+            _ = await previousApply?.value
+            guard let self else { return false }
+            return await self.performCandidateApply(candidate, context: context)
+        }
+        latestCandidateApply = apply
+        return await withTaskCancellationHandler {
+            await apply.value
+        } onCancel: {
+            apply.cancel()
+        }
+    }
+
+    /// State captured when the user clicked a candidate, before the choice waits for earlier ones.
+    private struct CandidateApplyContext {
+        let track: Track
+        let searchGeneration: UInt64
+        let offsetRevision: UInt64
+        let shouldLoadSavedOffset: Bool
+    }
+
+    private func performCandidateApply(_ candidate: LyricsSearchCandidate, context: CandidateApplyContext) async -> Bool {
+        let track = context.track
+        let expectedTrackKey = track.cacheKey
+        let expectedGeneration = context.searchGeneration
+        let capturedOffsetRevision = context.offsetRevision
+        let shouldLoadSavedOffset = context.shouldLoadSavedOffset
 
         // The automatic lookup keeps running until the chosen lyrics are ready, so a choice that
         // fails or is abandoned can never leave the lyrics stuck in `.loading`.

@@ -113,7 +113,8 @@ fi
 codesign --verify --deep --strict "$BUNDLE_DIR"
 
 # Without this entitlement the Hardened Runtime silently blocks every Apple Event to Spotify.
-if ! codesign -d --entitlements - --xml "$BUNDLE_DIR" 2>/dev/null | grep -q "com.apple.security.automation.apple-events"; then
+SIGNED_ENTITLEMENTS="$(codesign -d --entitlements - --xml "$BUNDLE_DIR" 2>/dev/null || true)"
+if [[ "$SIGNED_ENTITLEMENTS" != *"com.apple.security.automation.apple-events"* ]]; then
     echo "Error: signed bundle is missing the com.apple.security.automation.apple-events entitlement" >&2
     exit 1
 fi

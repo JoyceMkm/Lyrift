@@ -304,7 +304,9 @@ public actor LyricsCache {
             memorySelections[key] = selected
             return selected
         } catch {
-            Self.logger.error("Failed to read/decode lyrics selection \(url.lastPathComponent, privacy: .public): \(error.localizedDescription, privacy: .public)")
+            Self.logger.error("Discarding unreadable lyrics selection \(url.lastPathComponent, privacy: .public): \(error.localizedDescription, privacy: .public)")
+            try? FileManager.default.removeItem(at: url)
+            rememberMissingSelection(key)
             return nil
         }
     }

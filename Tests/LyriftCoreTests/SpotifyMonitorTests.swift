@@ -134,6 +134,8 @@ private final class MockAppleEventClient: SpotifyAppleEventClient, Sendable {
         var queriedProperties: [SpotifyAppleEventProperty] = []
         var sentCommands: [SpotifyAppleEventCommand] = []
         var values: [SpotifyAppleEventProperty: Result<SpotifyAppleEventValue, Error>] = [:]
+        /// One-shot results consumed before `values`, in order.
+        var queuedResults: [SpotifyAppleEventProperty: [Result<SpotifyAppleEventValue, Error>]] = [:]
         var commandError: Error?
     }
 
@@ -162,6 +164,10 @@ private final class MockAppleEventClient: SpotifyAppleEventClient, Sendable {
         lock.withLock { $0.values[property] = .failure(error) }
     }
 
+    func enqueue(_ results: [Result<SpotifyAppleEventValue, Error>], for property: SpotifyAppleEventProperty) {
+        lock.withLock { $0.queuedResults[property, default: []].append(contentsOf: results) }
+    }
+
     func setCommandError(_ error: Error?) {
         lock.withLock { $0.commandError = error }
     }
@@ -173,6 +179,11 @@ private final class MockAppleEventClient: SpotifyAppleEventClient, Sendable {
     ) throws -> SpotifyAppleEventValue {
         let result = lock.withLock { state -> Result<SpotifyAppleEventValue, Error> in
             state.queriedProperties.append(property)
+            if var queued = state.queuedResults[property], !queued.isEmpty {
+                let next = queued.removeFirst()
+                state.queuedResults[property] = queued
+                return next
+            }
             return state.values[property] ?? .success(.missing)
         }
         return try result.get()
@@ -1316,6 +1327,31 @@ final class SpotifyMonitorTests: XCTestCase {
         XCTAssertEqual(client.queriedProperties.filter { $0 == .playerPosition }.count, 2)
         XCTAssertEqual(snapshot.capturedAt.timeIntervalSince(t0), 1.03, accuracy: 0.0001)
         XCTAssertEqual(snapshot.positionUncertainty, 0.03, accuracy: 0.0001)
+    }
+
+    func testBridgeKeepsFirstSampleWhenSlowReadRetryFails() async throws {
+        let client = MockAppleEventClient()
+        client.setValue(.playbackStatus(.playing), for: .playerState)
+        client.setValue(.string("spotify:track:retry"), for: .trackID)
+        client.setValue(.string("Retry"), for: .trackName)
+        client.setValue(.string("Artist"), for: .trackArtist)
+        client.setValue(.string("Album"), for: .trackAlbum)
+        client.setValue(.double(200), for: .trackDuration)
+        client.enqueue([.success(.double(30.0)), .failure(SpotifyBridgeError.scriptExecutionFailed("timed out"))], for: .playerPosition)
+
+        let t0 = Date(timeIntervalSinceReferenceDate: 3_000)
+        // First read takes 0.4s (slow, so it is retried); the retry times out.
+        let clock = ScriptedClock([
+            t0, t0.addingTimeInterval(0.4),
+            t0.addingTimeInterval(0.5), t0.addingTimeInterval(2.0)
+        ])
+        let bridge = AppleEventSpotifyBridge(client: client, runningPIDProvider: { 1 }, clock: clock.next)
+
+        let snapshot = try await bridge.fetchSnapshot()
+        XCTAssertEqual(client.queriedProperties.filter { $0 == .playerPosition }.count, 2)
+        XCTAssertEqual(snapshot.position, 30.0, accuracy: 0.0001)
+        XCTAssertEqual(snapshot.capturedAt.timeIntervalSince(t0), 0.2, accuracy: 0.0001)
+        XCTAssertEqual(snapshot.positionUncertainty, 0.2, accuracy: 0.0001)
     }
 
     func testBridgeTwoTierLightweightPollingAndNoArtwork() async throws {

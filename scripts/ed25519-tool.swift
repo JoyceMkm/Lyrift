@@ -114,17 +114,22 @@ let arguments = Array(CommandLine.arguments.dropFirst())
 switch arguments.first {
 case "generate":
     guard arguments.count == 2 else { fail("Usage: ed25519-tool.swift generate <private-key-path>") }
-    let keyURL = URL(fileURLWithPath: arguments[1])
-    guard !FileManager.default.fileExists(atPath: keyURL.path) else {
-        fail("Refusing to overwrite existing key file at \(keyURL.path)")
+    let keyPath = arguments[1]
+    // O_EXCL refuses an existing file or symlink atomically, and the 0600 mode applies at creation,
+    // so the seed is never readable by other users, not even briefly.
+    let fd = open(keyPath, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0o600)
+    guard fd >= 0 else {
+        let reason = String(cString: strerror(errno))
+        fail("Could not create private key file at \(keyPath) (\(reason)); existing files are never overwritten")
     }
     let privateKey = Curve25519.Signing.PrivateKey()
-    let created = FileManager.default.createFile(
-        atPath: keyURL.path,
-        contents: Data((privateKey.rawRepresentation.base64EncodedString() + "\n").utf8),
-        attributes: [.posixPermissions: 0o600]
-    )
-    guard created else { fail("Could not write private key to \(keyURL.path)") }
+    let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+    do {
+        try handle.write(contentsOf: Data((privateKey.rawRepresentation.base64EncodedString() + "\n").utf8))
+        try handle.close()
+    } catch {
+        fail("Could not write private key to \(keyPath): \(error)")
+    }
     print(privateKey.publicKey.rawRepresentation.base64EncodedString())
 
 case "public-key":

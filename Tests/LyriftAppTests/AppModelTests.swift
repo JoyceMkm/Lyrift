@@ -1715,6 +1715,72 @@ final class AppModelTests: XCTestCase {
         XCTAssertTrue(rematched, "Re-match must clear the manual choice and load automatic lyrics")
     }
 
+    func testLaterManualChoiceWinsEvenWhenEarlierChoiceFinishesLast() async {
+        let bridge = MockSpotifyBridge()
+        let track = Track(id: "spotify:track:order", name: "Order Song", artist: "Artist", duration: 200)
+        let firstDoc = LyricsDocument(
+            trackID: track.id, trackName: track.name, artistName: track.artist,
+            provider: .kugou, kind: .synced, lines: [LyricLine(time: 1, text: "First choice")]
+        )
+        let secondDoc = LyricsDocument(
+            trackID: track.id, trackName: track.name, artistName: track.artist,
+            provider: .netease, kind: .synced, lines: [LyricLine(time: 1, text: "Second choice")]
+        )
+        let firstCandidate = LyricsSearchCandidate(
+            id: "kugou:1:a", provider: .kugou, title: track.name, artist: track.artist,
+            duration: 200, hasSyncedLyrics: true, score: 0.9, payload: .kugou(id: "1", accesskey: "a")
+        )
+        let secondCandidate = LyricsSearchCandidate(
+            id: "netease:2", provider: .netease, title: track.name, artist: track.artist,
+            duration: 200, hasSyncedLyrics: true, score: 0.8, payload: .netease(songID: 2)
+        )
+
+        let releaseFirst = AsyncGate()
+        let lrclib = StubLyricsProvider(id: .lrclib, handler: { _ in nil })
+        let netease = StubLyricsProvider(id: .netease, handler: { _ in nil }, fetchCandidateHandler: { _, _ in secondDoc })
+        let kugou = StubLyricsProvider(id: .kugou, handler: { _ in nil }, fetchCandidateHandler: { _, _ in
+            await releaseFirst.wait()
+            return firstDoc
+        })
+        bridge.setSnapshot(PlaybackSnapshot(status: .playing, track: track, position: 5, isSpotifyRunning: true))
+
+        let service = LyricsService(providers: [lrclib, netease, kugou], cache: makeLyricsCache())
+        let model = AppModel(
+            monitor: SpotifyPlaybackMonitor(bridge: bridge),
+            lyricsService: service,
+            networkMonitor: MockNetworkMonitor(),
+            userDefaults: makeIsolatedDefaults(),
+            initialUpdateCheckDelayNanoseconds: 3_600_000_000_000
+        )
+        model.settings.autoCheckUpdates = false
+        model.start()
+        defer {
+            releaseFirst.open()
+            model.stop()
+        }
+        let settled = await waitUntil { model.lyricsState == .notFound }
+        XCTAssertTrue(settled)
+
+        // Pick A (slow), close the picker, reopen it and pick B (fast), then let A finish.
+        let firstApply = Task { await model.applyLyricsCandidate(firstCandidate) }
+        let applying = await waitUntil { model.applyingCandidateID == firstCandidate.id }
+        XCTAssertTrue(applying)
+        model.clearCandidateSearch()
+        let secondApply = Task { await model.applyLyricsCandidate(secondCandidate) }
+        try? await Task.sleep(nanoseconds: 50_000_000)
+        releaseFirst.open()
+        _ = await firstApply.value
+        let secondApplied = await secondApply.value
+
+        XCTAssertTrue(secondApplied)
+        XCTAssertEqual(model.lyricsState.document?.provider, .netease, "The last click must be what is shown")
+        let stored = await service.fetchLyrics(for: track, preference: model.settings.providerPreference, forceRefresh: true)
+        guard case let .found(storedDoc, _) = stored.status else {
+            return XCTFail("Expected the manual choice to be stored")
+        }
+        XCTAssertEqual(storedDoc.provider, .netease, "The last click must be what is saved")
+    }
+
     // MARK: - Overlapping Update Checks
 
     func testBackgroundUpdateCheckNeverCancelsOrHidesUserCheck() async {

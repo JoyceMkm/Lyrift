@@ -22,6 +22,9 @@ public final class SpotifyPlaybackMonitor: @unchecked Sendable {
     /// Measured positions that differ from the interpolated estimate by at least this much (plus the
     /// measurement's own round-trip uncertainty) are emitted as a fresh snapshot.
     public static let driftResyncThreshold: TimeInterval = 0.12
+    /// Upper bound on how much a slow measurement may widen the drift threshold, so a busy Spotify
+    /// cannot hide real drift or a short seek behind its own reply latency.
+    static let maximumUncertaintyAllowance: TimeInterval = 0.1
 
     struct PollSchedule: Equatable, Sendable {
         let intervalNanoseconds: UInt64
@@ -637,7 +640,8 @@ public final class SpotifyPlaybackMonitor: @unchecked Sendable {
                 let drifted = LyricsSyncEngine.shouldResync(
                     estimatedPosition: estimatedNow,
                     measuredPosition: measured.position,
-                    threshold: Self.driftResyncThreshold + measured.positionUncertainty
+                    threshold: Self.driftResyncThreshold
+                        + min(measured.positionUncertainty, Self.maximumUncertaintyAllowance)
                 )
 
                 if state.inFlightPollForceEmit || trackChanged || statusChanged || drifted {

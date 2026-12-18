@@ -1256,8 +1256,9 @@ public struct PlaybackProgressMicroBar: View {
 
     public var body: some View {
         if snapshot.status == .playing && isActive && duration > 0 {
-            TimelineView(.periodic(from: .now, by: 1.0)) { context in
-                progressContent(position: snapshot.interpolatedPosition(at: context.date))
+            // `capturedAt` is on the monotonic PlaybackClock timeline, not the wall clock `context.date` uses.
+            TimelineView(.periodic(from: .now, by: 1.0)) { _ in
+                progressContent(position: snapshot.interpolatedPosition(at: PlaybackClock.now()))
             }
         } else {
             progressContent(position: snapshot.position)
