@@ -25,3 +25,7 @@ jobs:
 
       - name: Test
         run: swift test
+
+      - name: Package app bundle (ad-hoc)
+        # Catches packaging regressions, including a missing Apple Events entitlement.
+        run: ./scripts/build-app.sh release

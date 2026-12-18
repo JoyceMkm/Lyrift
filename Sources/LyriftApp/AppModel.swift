@@ -287,8 +287,9 @@ public final class AppModel {
     }
 
     public nonisolated static func defaultBundleVersion() -> SemanticVersion {
-        let raw = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.4.0"
-        return SemanticVersion(parsing: raw) ?? SemanticVersion(major: 0, minor: 4, patch: 0)
+        SemanticVersion(parsing: LyriftBuildInfo.version())
+            ?? SemanticVersion(parsing: LyriftBuildInfo.fallbackVersion)
+            ?? SemanticVersion(major: 0, minor: 0, patch: 0)
     }
 
     public func start() {

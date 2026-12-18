@@ -8,6 +8,7 @@ CONFIGURATION="${1:-release}"
 VERSION_INPUT="${2:-}"
 ARCH="${3:-arm64}"
 CODESIGN_IDENTITY="${CODESIGN_IDENTITY:--}"
+ENTITLEMENTS="$ROOT_DIR/Resources/Lyrift.entitlements"
 
 case "$CONFIGURATION" in
     debug|release) ;;
@@ -69,24 +70,52 @@ if [[ -n "$VERSION_INPUT" ]]; then
     echo "Set CFBundleShortVersionString to $CLEAN_VERSION"
 fi
 
+# Embed the Ed25519 update-signing public key so this build verifies future updates (fail-closed).
+# Taken from LYRIFT_ED25519_PUBLIC_KEY, or derived from the private key used to sign releases.
+UPDATE_PUBLIC_KEY="${LYRIFT_ED25519_PUBLIC_KEY:-}"
+if [[ -z "$UPDATE_PUBLIC_KEY" && ( -n "${LYRIFT_ED25519_PRIVATE_KEY:-}" || -n "${LYRIFT_ED25519_PRIVATE_KEY_FILE:-}" ) ]]; then
+    UPDATE_PUBLIC_KEY="$(swift "$ROOT_DIR/scripts/ed25519-tool.swift" public-key)"
+fi
+if [[ -n "$UPDATE_PUBLIC_KEY" ]]; then
+    # A raw 32-byte Ed25519 key is exactly 44 Base64 characters; anything else would make every update fail.
+    if [[ ! "$UPDATE_PUBLIC_KEY" =~ ^[A-Za-z0-9+/]{43}=$ ]]; then
+        echo "Error: Ed25519 update public key must be Base64 of 32 raw bytes" >&2
+        exit 1
+    fi
+    /usr/libexec/PlistBuddy -c "Add :LyriftUpdatePublicKey string $UPDATE_PUBLIC_KEY" "$BUNDLE_DIR/Contents/Info.plist"
+    echo "Embedded Ed25519 update public key"
+else
+    echo "Warning: no Ed25519 update public key; this build will not verify update signatures."
+fi
+
 if [[ "$CODESIGN_IDENTITY" == "-" ]]; then
     # NOTE: Ad-hoc signing (`-`) binds the designated requirement to this build's CDHash.
     # Because the CDHash changes on every rebuild, macOS TCC Automation permissions
     # (e.g., Spotify AppleEvents control) may need to be re-granted after updating.
     # Set CODESIGN_IDENTITY to a "Developer ID Application: ..." certificate for stable TCC identity.
     echo "Warning: Ad-hoc signing (-). Each build produces a new CDHash, so macOS TCC Automation permissions may require re-approval after updates."
-    codesign --force --deep --sign - --identifier "com.lyrift.app" "$BUNDLE_DIR"
+    codesign --force --deep --sign - \
+        --entitlements "$ENTITLEMENTS" \
+        --identifier "com.lyrift.app" \
+        "$BUNDLE_DIR"
 else
     echo "Signing with identity '$CODESIGN_IDENTITY' (Hardened Runtime + timestamp)..."
     codesign --force --deep \
         --sign "$CODESIGN_IDENTITY" \
         --options runtime \
         --timestamp \
+        --entitlements "$ENTITLEMENTS" \
         --identifier "com.lyrift.app" \
         "$BUNDLE_DIR"
-    echo "Note: Signed with Hardened Runtime (--options runtime --timestamp). For public distribution, submit the DMG/app for Apple notarization via notarytool."
+    echo "Note: Signed with Hardened Runtime. scripts/build-release.sh notarizes when notary credentials are set."
 fi
 
 codesign --verify --deep --strict "$BUNDLE_DIR"
+
+# Without this entitlement the Hardened Runtime silently blocks every Apple Event to Spotify.
+if ! codesign -d --entitlements - --xml "$BUNDLE_DIR" 2>/dev/null | grep -q "com.apple.security.automation.apple-events"; then
+    echo "Error: signed bundle is missing the com.apple.security.automation.apple-events entitlement" >&2
+    exit 1
+fi
 
 echo "Built app bundle: $BUNDLE_DIR"

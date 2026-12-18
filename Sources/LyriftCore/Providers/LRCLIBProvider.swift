@@ -38,10 +38,7 @@ public final class LRCLIBProvider: LyricsProvider {
     public let userAgent: String
 
     public static func makeUserAgent(bundle: Bundle = .main) -> String {
-        let rawVersion = bundle.infoDictionary?["CFBundleShortVersionString"] as? String
-        let version = rawVersion?.trimmingCharacters(in: .whitespacesAndNewlines)
-        let resolvedVersion = (version?.isEmpty == false) ? version! : "0.4.0"
-        return "Lyrift/\(resolvedVersion) (macOS Floating Lyrics)"
+        "Lyrift/\(LyriftBuildInfo.version(in: bundle)) (macOS Floating Lyrics)"
     }
 
     public init(session: URLSession? = nil, bundle: Bundle = .main) {

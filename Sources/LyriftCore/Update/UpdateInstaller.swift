@@ -24,9 +24,19 @@ public enum UpdateInstallStage: Equatable, Sendable {
 public final class UpdateInstaller: Sendable {
     public static let expectedBundleIdentifier = "com.lyrift.app"
 
-    /// Optional built-in Base64-encoded 32-byte raw Ed25519 public key for release verification.
-    /// Populate this placeholder once release signing keys are provisioned in CI.
-    public static let defaultPublicKeyBase64: String? = nil
+    /// Info.plist key holding the Base64 Ed25519 release-signing public key. `scripts/build-app.sh`
+    /// writes it when the release signing key is configured, so every signed build verifies the
+    /// next update against the key it shipped with.
+    public static let publicKeyInfoPlistKey = "LyriftUpdatePublicKey"
+
+    /// Built-in Base64-encoded 32-byte raw Ed25519 public key for release verification, if this build has one.
+    public static let defaultPublicKeyBase64: String? = publicKey(fromInfoDictionary: Bundle.main.infoDictionary)
+
+    static func publicKey(fromInfoDictionary info: [String: Any]?) -> String? {
+        guard let raw = info?[publicKeyInfoPlistKey] as? String else { return nil }
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? nil : trimmed
+    }
 
     internal typealias SwapLauncher = @Sendable (Int32, URL, URL) throws -> Void
 
