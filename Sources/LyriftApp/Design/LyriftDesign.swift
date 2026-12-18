@@ -1056,7 +1056,6 @@ public struct LyriftSegmentedPill<Selection: Hashable>: View {
     public let tone: LyriftControlTone
     public let compact: Bool
     public let label: (Selection) -> String
-    public let systemImage: ((Selection) -> String?)?
 
     @Namespace private var pillNamespace
     @State private var hoveredOption: Selection?
@@ -1067,15 +1066,13 @@ public struct LyriftSegmentedPill<Selection: Hashable>: View {
         selection: Binding<Selection>,
         tone: LyriftControlTone = .adaptive,
         compact: Bool = false,
-        label: @escaping (Selection) -> String,
-        systemImage: ((Selection) -> String?)? = nil
+        label: @escaping (Selection) -> String
     ) {
         self.options = options
         self._selection = selection
         self.tone = tone
         self.compact = compact
         self.label = label
-        self.systemImage = systemImage
     }
 
     private var trackFill: Color {
@@ -1114,29 +1111,23 @@ public struct LyriftSegmentedPill<Selection: Hashable>: View {
                         selection = option
                     }
                 } label: {
-                    HStack(spacing: compact ? 3 : 4) {
-                        if let icon = systemImage?(option), !icon.isEmpty {
-                            Image(systemName: icon)
-                                .font(.system(size: compact ? 9.5 : 10.5, weight: .semibold))
+                    Text(label(option))
+                        .font(.system(size: compact ? 10.5 : 11.5, weight: isSelected ? .semibold : .medium))
+                        .lineLimit(1)
+                        .foregroundStyle(textColor(isSelected: isSelected, isHovered: isHovered))
+                        .frame(maxWidth: compact ? nil : .infinity)
+                        .padding(.horizontal, compact ? 8 : 10)
+                        .padding(.vertical, compact ? 3.5 : 4.5)
+                        .background {
+                            if isSelected {
+                                activeThumb
+                                    .matchedGeometryEffect(id: "lyriftSegmentedActivePill", in: pillNamespace)
+                            } else if isHovered {
+                                Capsule(style: .continuous)
+                                    .fill(tone == .adaptive ? Color.primary.opacity(0.04) : Color.white.opacity(0.08))
+                            }
                         }
-                        Text(label(option))
-                            .font(.system(size: compact ? 10.5 : 11.5, weight: isSelected ? .semibold : .medium))
-                            .lineLimit(1)
-                    }
-                    .foregroundStyle(textColor(isSelected: isSelected, isHovered: isHovered))
-                    .frame(maxWidth: compact ? nil : .infinity)
-                    .padding(.horizontal, compact ? 8 : 10)
-                    .padding(.vertical, compact ? 3.5 : 4.5)
-                    .background {
-                        if isSelected {
-                            activeThumb
-                                .matchedGeometryEffect(id: "lyriftSegmentedActivePill", in: pillNamespace)
-                        } else if isHovered {
-                            Capsule(style: .continuous)
-                                .fill(tone == .adaptive ? Color.primary.opacity(0.04) : Color.white.opacity(0.08))
-                        }
-                    }
-                    .contentShape(Capsule(style: .continuous))
+                        .contentShape(Capsule(style: .continuous))
                 }
                 .buttonStyle(.plain)
                 .onHover { hovering in

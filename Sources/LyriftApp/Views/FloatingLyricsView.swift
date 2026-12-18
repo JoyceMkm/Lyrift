@@ -585,7 +585,7 @@ struct FloatingLyricsView: View {
                 barDivider
 
                 LyriftStepperPill(
-                    valueText: formattedOffset(model.userOffset),
+                    valueText: LyricsFormatting.formattedOffset(model.userOffset),
                     tone: .lightOnDark,
                     minValueWidth: 36,
                     decrementHelp: L10n.Overlay.delayLyricsHelp,
@@ -698,18 +698,12 @@ struct FloatingLyricsView: View {
     }
 
     private func nonMusicSubtitle(for track: Track?) -> String {
-        let lower = track?.id.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
-        if lower.hasPrefix("spotify:episode:") {
+        if track?.isPodcastEpisode == true {
             return L10n.Overlay.podcastStatus
         }
-        if lower.hasPrefix("spotify:ad:") {
+        if track?.isAdvertisement == true {
             return L10n.Overlay.advertisementStatus
         }
         return L10n.Overlay.nonMusicStatus
-    }
-
-    private func formattedOffset(_ offset: TimeInterval) -> String {
-        if abs(offset) < 0.01 { return "0.0s" }
-        return String(format: "%+.1fs", offset)
     }
 }

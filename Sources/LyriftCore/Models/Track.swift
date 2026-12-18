@@ -63,11 +63,21 @@ public struct Track: Codable, Equatable, Hashable, Sendable {
 
     /// Returns `false` for non-music Spotify items such as advertisements and podcast episodes.
     public var isMusicTrack: Bool {
-        let lowercasedID = id.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        if lowercasedID.hasPrefix("spotify:ad:") || lowercasedID.hasPrefix("spotify:episode:") {
-            return false
-        }
-        return true
+        !isAdvertisement && !isPodcastEpisode
+    }
+
+    /// `true` for Spotify advertisement items (`spotify:ad:` URIs, case-insensitive).
+    public var isAdvertisement: Bool {
+        normalizedID.hasPrefix("spotify:ad:")
+    }
+
+    /// `true` for Spotify podcast episodes (`spotify:episode:` URIs, case-insensitive).
+    public var isPodcastEpisode: Bool {
+        normalizedID.hasPrefix("spotify:episode:")
+    }
+
+    private var normalizedID: String {
+        id.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
     }
 
     /// Legacy safe filename/key identifier kept for backward-compatible offset and cache migration.

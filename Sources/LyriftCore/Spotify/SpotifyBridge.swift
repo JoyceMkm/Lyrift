@@ -66,7 +66,7 @@ protocol SpotifyAppleEventClient: Sendable {
 /// - `ScriptKind` / `allScriptSources` retain the equivalent AppleScript definitions (each wrapped in
 ///   `with timeout of 2 seconds ... end timeout` and without `artwork url`) as compile-checked `.sdef`
 ///   reference scripts.
-public final class AppleScriptSpotifyBridge: SpotifyBridgeProtocol, Sendable {
+public final class AppleEventSpotifyBridge: SpotifyBridgeProtocol, Sendable {
     public static let spotifyBundleIdentifier = "com.spotify.client"
     public static let defaultTimeout: TimeInterval = 1.5
     /// Round trips slower than this make the position timestamp too uncertain, so it is re-read once.
@@ -197,7 +197,7 @@ public final class AppleScriptSpotifyBridge: SpotifyBridgeProtocol, Sendable {
 
     init(
         client: any SpotifyAppleEventClient,
-        timeout: TimeInterval = AppleScriptSpotifyBridge.defaultTimeout,
+        timeout: TimeInterval = AppleEventSpotifyBridge.defaultTimeout,
         runningPIDProvider: @escaping @Sendable () -> pid_t?,
         clock: @escaping @Sendable () -> Date = PlaybackClock.now
     ) {
@@ -509,7 +509,7 @@ private struct LiveSpotifyAppleEventClient: SpotifyAppleEventClient {
 
             // Fatal transport/TCC/lifecycle errors always propagate.
             if Self.isFatalStatus(status) || property == .playerState {
-                throw AppleScriptSpotifyBridge.mapOSStatus(status, message: errMsg)
+                throw AppleEventSpotifyBridge.mapOSStatus(status, message: errMsg)
             }
 
             // Optional track metadata may be unavailable transiently (e.g., ads, podcasts, transitions).
@@ -558,7 +558,7 @@ private struct LiveSpotifyAppleEventClient: SpotifyAppleEventClient {
         let reply = try send(event: event, timeout: timeout)
         if let errNum = reply.paramDescriptor(forKeyword: AEKeyword(keyErrorNumber))?.int32Value, errNum != 0 {
             let errMsg = reply.paramDescriptor(forKeyword: AEKeyword(keyErrorString))?.stringValue
-            throw AppleScriptSpotifyBridge.mapOSStatus(OSStatus(errNum), message: errMsg)
+            throw AppleEventSpotifyBridge.mapOSStatus(OSStatus(errNum), message: errMsg)
         }
     }
 
@@ -568,7 +568,7 @@ private struct LiveSpotifyAppleEventClient: SpotifyAppleEventClient {
         } catch {
             let nsError = error as NSError
             if nsError.domain == NSOSStatusErrorDomain {
-                throw AppleScriptSpotifyBridge.mapOSStatus(OSStatus(nsError.code), message: nsError.localizedDescription)
+                throw AppleEventSpotifyBridge.mapOSStatus(OSStatus(nsError.code), message: nsError.localizedDescription)
             }
             throw SpotifyBridgeError.scriptExecutionFailed(error.localizedDescription)
         }
@@ -655,3 +655,7 @@ private struct LiveSpotifyAppleEventClient: SpotifyAppleEventClient {
         return result
     }
 }
+
+/// The bridge sends raw Apple Events and never runs AppleScript; this name is kept for source compatibility.
+@available(*, deprecated, renamed: "AppleEventSpotifyBridge")
+public typealias AppleScriptSpotifyBridge = AppleEventSpotifyBridge

@@ -362,7 +362,7 @@ final class SpotifyMonitorTests: XCTestCase {
             notificationConfirmDelayNanoseconds: confirmDelayNs,
             launchConfirmDelayNanoseconds: confirmDelayNs,
             workspaceSpotifyMatcher: { notification in
-                (notification.userInfo?["bundleID"] as? String) == AppleScriptSpotifyBridge.spotifyBundleIdentifier
+                (notification.userInfo?["bundleID"] as? String) == AppleEventSpotifyBridge.spotifyBundleIdentifier
             },
             initialIsSpotifyFrontmost: initialIsSpotifyFrontmost
         )
@@ -387,7 +387,7 @@ final class SpotifyMonitorTests: XCTestCase {
             notificationConfirmDelayNanoseconds: confirmDelayNs,
             launchConfirmDelayNanoseconds: confirmDelayNs,
             workspaceSpotifyMatcher: { notification in
-                (notification.userInfo?["bundleID"] as? String) == AppleScriptSpotifyBridge.spotifyBundleIdentifier
+                (notification.userInfo?["bundleID"] as? String) == AppleEventSpotifyBridge.spotifyBundleIdentifier
             },
             initialIsSpotifyFrontmost: initialIsSpotifyFrontmost
         )
@@ -687,7 +687,7 @@ final class SpotifyMonitorTests: XCTestCase {
         workspaceCenter.post(
             name: NSWorkspace.didTerminateApplicationNotification,
             object: nil,
-            userInfo: ["bundleID": AppleScriptSpotifyBridge.spotifyBundleIdentifier]
+            userInfo: ["bundleID": AppleEventSpotifyBridge.spotifyBundleIdentifier]
         )
 
         let gotIdle = await collector.waitUntil { events, _ in
@@ -1071,7 +1071,7 @@ final class SpotifyMonitorTests: XCTestCase {
         workspaceCenter.post(
             name: NSWorkspace.didActivateApplicationNotification,
             object: nil,
-            userInfo: ["bundleID": AppleScriptSpotifyBridge.spotifyBundleIdentifier]
+            userInfo: ["bundleID": AppleEventSpotifyBridge.spotifyBundleIdentifier]
         )
 
         XCTAssertEqual(monitor.currentPollSchedule(), intervals.playingActive)
@@ -1251,25 +1251,25 @@ final class SpotifyMonitorTests: XCTestCase {
 
     func testNormalizeDurationAtZeroAndActivePositions() {
         // position == 0: milliseconds (>= 5_000) convert to seconds
-        XCTAssertEqual(AppleScriptSpotifyBridge.normalizeDuration(225_000, position: 0), 225.0, accuracy: 0.001)
-        XCTAssertEqual(AppleScriptSpotifyBridge.normalizeDuration(5_000, position: 0), 5.0, accuracy: 0.001)
+        XCTAssertEqual(AppleEventSpotifyBridge.normalizeDuration(225_000, position: 0), 225.0, accuracy: 0.001)
+        XCTAssertEqual(AppleEventSpotifyBridge.normalizeDuration(5_000, position: 0), 5.0, accuracy: 0.001)
 
         // position == 0: seconds (< 5_000) stay in seconds (no 0.225s bug!)
-        XCTAssertEqual(AppleScriptSpotifyBridge.normalizeDuration(225.0, position: 0), 225.0, accuracy: 0.001)
-        XCTAssertEqual(AppleScriptSpotifyBridge.normalizeDuration(4_999.0, position: 0), 4_999.0, accuracy: 0.001)
+        XCTAssertEqual(AppleEventSpotifyBridge.normalizeDuration(225.0, position: 0), 225.0, accuracy: 0.001)
+        XCTAssertEqual(AppleEventSpotifyBridge.normalizeDuration(4_999.0, position: 0), 4_999.0, accuracy: 0.001)
 
         // position > 1: normal ms and seconds fallback
-        XCTAssertEqual(AppleScriptSpotifyBridge.normalizeDuration(225_000, position: 40), 225.0, accuracy: 0.001)
-        XCTAssertEqual(AppleScriptSpotifyBridge.normalizeDuration(225.0, position: 40), 225.0, accuracy: 0.001)
+        XCTAssertEqual(AppleEventSpotifyBridge.normalizeDuration(225_000, position: 40), 225.0, accuracy: 0.001)
+        XCTAssertEqual(AppleEventSpotifyBridge.normalizeDuration(225.0, position: 40), 225.0, accuracy: 0.001)
 
         // position > 1: long podcast (>83m) already reported in seconds (>= 5_000) rescued by position sanity check
-        XCTAssertEqual(AppleScriptSpotifyBridge.normalizeDuration(7_200, position: 3_600), 7_200.0, accuracy: 0.001)
+        XCTAssertEqual(AppleEventSpotifyBridge.normalizeDuration(7_200, position: 3_600), 7_200.0, accuracy: 0.001)
 
         // Edge cases: zero, negative, non-finite
-        XCTAssertEqual(AppleScriptSpotifyBridge.normalizeDuration(0, position: 0), 0)
-        XCTAssertEqual(AppleScriptSpotifyBridge.normalizeDuration(-100, position: 10), 0)
-        XCTAssertEqual(AppleScriptSpotifyBridge.normalizeDuration(.nan, position: 0), 0)
-        XCTAssertEqual(AppleScriptSpotifyBridge.normalizeDuration(.infinity, position: 0), 0)
+        XCTAssertEqual(AppleEventSpotifyBridge.normalizeDuration(0, position: 0), 0)
+        XCTAssertEqual(AppleEventSpotifyBridge.normalizeDuration(-100, position: 10), 0)
+        XCTAssertEqual(AppleEventSpotifyBridge.normalizeDuration(.nan, position: 0), 0)
+        XCTAssertEqual(AppleEventSpotifyBridge.normalizeDuration(.infinity, position: 0), 0)
     }
 
     func testBridgeTimestampsPositionAtRoundTripMidpoint() async throws {
@@ -1284,7 +1284,7 @@ final class SpotifyMonitorTests: XCTestCase {
 
         let t0 = Date(timeIntervalSinceReferenceDate: 1_000)
         let clock = ScriptedClock([t0, t0.addingTimeInterval(0.08)])
-        let bridge = AppleScriptSpotifyBridge(client: client, runningPIDProvider: { 1 }, clock: clock.next)
+        let bridge = AppleEventSpotifyBridge(client: client, runningPIDProvider: { 1 }, clock: clock.next)
 
         let snapshot = try await bridge.fetchSnapshot()
         XCTAssertEqual(snapshot.position, 42.0, accuracy: 0.0001)
@@ -1310,7 +1310,7 @@ final class SpotifyMonitorTests: XCTestCase {
             t0, t0.addingTimeInterval(0.5),
             t0.addingTimeInterval(1.0), t0.addingTimeInterval(1.06)
         ])
-        let bridge = AppleScriptSpotifyBridge(client: client, runningPIDProvider: { 1 }, clock: clock.next)
+        let bridge = AppleEventSpotifyBridge(client: client, runningPIDProvider: { 1 }, clock: clock.next)
 
         let snapshot = try await bridge.fetchSnapshot()
         XCTAssertEqual(client.queriedProperties.filter { $0 == .playerPosition }.count, 2)
@@ -1328,7 +1328,7 @@ final class SpotifyMonitorTests: XCTestCase {
         client.setValue(.double(210_000), for: .trackDuration)
         client.setValue(.double(12.5), for: .playerPosition)
 
-        let bridge = AppleScriptSpotifyBridge(client: client, runningPIDProvider: { 12345 })
+        let bridge = AppleEventSpotifyBridge(client: client, runningPIDProvider: { 12345 })
 
         // 1. First poll: cache miss -> full fetch (7 properties, NO artwork).
         let first = try await bridge.fetchSnapshot()
@@ -1395,7 +1395,7 @@ final class SpotifyMonitorTests: XCTestCase {
         client.setValue(.string("spotify:track:hint"), for: .trackID)
         client.setValue(.double(33.0), for: .playerPosition)
 
-        let bridge = AppleScriptSpotifyBridge(client: client, runningPIDProvider: { 999 })
+        let bridge = AppleEventSpotifyBridge(client: client, runningPIDProvider: { 999 })
         let hint = Track(
             id: "spotify:track:hint",
             name: "Hinted Track",
@@ -1414,7 +1414,7 @@ final class SpotifyMonitorTests: XCTestCase {
     func testBridgeControlCommandsAndNotRunningGuard() async throws {
         let client = MockAppleEventClient()
         let running = OSAllocatedUnfairLock(initialState: false)
-        let bridge = AppleScriptSpotifyBridge(
+        let bridge = AppleEventSpotifyBridge(
             client: client,
             runningPIDProvider: { running.withLock { $0 ? 42 : nil } }
         )
@@ -1442,18 +1442,18 @@ final class SpotifyMonitorTests: XCTestCase {
 
     func testOSStatusErrorMapping() {
         XCTAssertEqual(
-            AppleScriptSpotifyBridge.mapOSStatus(OSStatus(errAEEventNotPermitted)),
+            AppleEventSpotifyBridge.mapOSStatus(OSStatus(errAEEventNotPermitted)),
             .automationPermissionDenied
         )
         XCTAssertEqual(
-            AppleScriptSpotifyBridge.mapOSStatus(OSStatus(procNotFound)),
+            AppleEventSpotifyBridge.mapOSStatus(OSStatus(procNotFound)),
             .notRunning
         )
         XCTAssertEqual(
-            AppleScriptSpotifyBridge.mapOSStatus(OSStatus(connectionInvalid)),
+            AppleEventSpotifyBridge.mapOSStatus(OSStatus(connectionInvalid)),
             .notRunning
         )
-        if case let .scriptExecutionFailed(msg) = AppleScriptSpotifyBridge.mapOSStatus(OSStatus(errAETimeout)) {
+        if case let .scriptExecutionFailed(msg) = AppleEventSpotifyBridge.mapOSStatus(OSStatus(errAETimeout)) {
             XCTAssertTrue(msg.contains("-1712"))
         } else {
             XCTFail("Expected scriptExecutionFailed for errAETimeout")
@@ -1474,8 +1474,8 @@ final class SpotifyMonitorTests: XCTestCase {
             "Spotify not installed"
         )
 
-        XCTAssertFalse(AppleScriptSpotifyBridge.allScriptSources.isEmpty)
-        for source in AppleScriptSpotifyBridge.allScriptSources {
+        XCTAssertFalse(AppleEventSpotifyBridge.allScriptSources.isEmpty)
+        for source in AppleEventSpotifyBridge.allScriptSources {
             XCTAssertTrue(
                 source.contains("with timeout of 2 seconds"),
                 "Every Spotify AppleScript must enforce an explicit timeout: \(source)"

@@ -1761,6 +1761,14 @@ final class AppModelTests: XCTestCase {
         XCTAssertEqual(requestCount.withLock { $0 }, 2)
     }
 
+    func testOffsetLabelIsSignedWithOneDecimalAndNeverShowsNegativeZero() {
+        XCTAssertEqual(LyricsFormatting.formattedOffset(0), "0.0s")
+        XCTAssertEqual(LyricsFormatting.formattedOffset(-0.004), "0.0s")
+        XCTAssertEqual(LyricsFormatting.formattedOffset(0.1), "+0.1s")
+        XCTAssertEqual(LyricsFormatting.formattedOffset(-1.25), "-1.2s")
+        XCTAssertEqual(LyricsFormatting.formattedOffset(2.5), "+2.5s")
+    }
+
     func testOffsetStepperUsesFineStepAndShiftForCoarseStep() {
         XCTAssertEqual(AppModel.offsetStep(for: []), 0.1, accuracy: 0.0001)
         XCTAssertEqual(AppModel.offsetStep(for: [.shift]), 0.5, accuracy: 0.0001)

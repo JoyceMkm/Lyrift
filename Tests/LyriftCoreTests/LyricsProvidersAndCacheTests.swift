@@ -170,6 +170,20 @@ final class LyricsProvidersAndCacheTests: XCTestCase {
         XCTAssertFalse(Track(id: "Spotify:Episode:MixedCase", name: "Podcast Ep 2", artist: "Host").isMusicTrack)
     }
 
+    func testTrackDistinguishesAdvertisementsFromPodcastEpisodes() {
+        let ad = Track(id: "  SPOTIFY:AD:12345 ", name: "Advertisement", artist: "")
+        XCTAssertTrue(ad.isAdvertisement)
+        XCTAssertFalse(ad.isPodcastEpisode)
+
+        let episode = Track(id: "Spotify:Episode:67890", name: "Podcast Ep 1", artist: "Host")
+        XCTAssertTrue(episode.isPodcastEpisode)
+        XCTAssertFalse(episode.isAdvertisement)
+
+        let song = Track(id: "spotify:track:4uLU6hMCjMI75M1A2tKUQC", name: "Song", artist: "Artist")
+        XCTAssertFalse(song.isAdvertisement)
+        XCTAssertFalse(song.isPodcastEpisode)
+    }
+
     func testDiskCacheKeyIsFixedLengthAndCaseSensitive() {
         let upper = Track(id: "spotify:track:AbCdEf", name: "A", artist: "B")
         let lower = Track(id: "spotify:track:abcdef", name: "A", artist: "B")
@@ -887,9 +901,9 @@ final class LyricsProvidersAndCacheTests: XCTestCase {
 
     func testSpotifyDurationNormalization() {
         // Normal Spotify ms value (3m 45s = 225000 ms)
-        XCTAssertEqual(AppleScriptSpotifyBridge.normalizeDuration(225_000, position: 40), 225.0, accuracy: 0.01)
+        XCTAssertEqual(AppleEventSpotifyBridge.normalizeDuration(225_000, position: 40), 225.0, accuracy: 0.01)
         // Defensive fallback if a future client ever reports seconds directly
-        XCTAssertEqual(AppleScriptSpotifyBridge.normalizeDuration(225, position: 40), 225.0, accuracy: 0.01)
+        XCTAssertEqual(AppleEventSpotifyBridge.normalizeDuration(225, position: 40), 225.0, accuracy: 0.01)
     }
 
     func testAppSettingsClampsBackdropOpacityAndOverlayWidth() throws {
