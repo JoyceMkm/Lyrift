@@ -1624,4 +1624,140 @@ final class AppModelTests: XCTestCase {
             "User-selected candidate must persist in cache even after changing settings.providerPreference"
         )
     }
+
+    // MARK: - Manual Selection During Automatic Lookup
+
+    func testClosingPickerOrFailedChoiceDuringAutomaticLookupNeverLeavesLyricsLoading() async {
+        let bridge = MockSpotifyBridge()
+        let track = Track(id: "spotify:track:race", name: "Race Song", artist: "Artist", duration: 200)
+        let autoDoc = LyricsDocument(
+            trackID: track.id, trackName: track.name, artistName: track.artist,
+            provider: .lrclib, kind: .plain, lines: [], plainText: "Automatic lyrics"
+        )
+        let pickedDoc = LyricsDocument(
+            trackID: track.id, trackName: track.name, artistName: track.artist,
+            provider: .kugou, kind: .synced, lines: [LyricLine(time: 1, text: "Picked")]
+        )
+        let goodCandidate = LyricsSearchCandidate(
+            id: "kugou:1:a", provider: .kugou, title: track.name, artist: track.artist,
+            duration: 200, hasSyncedLyrics: true, score: 0.9, payload: .kugou(id: "1", accesskey: "a")
+        )
+        let badCandidate = LyricsSearchCandidate(
+            id: "netease:2", provider: .netease, title: track.name, artist: track.artist,
+            duration: 200, hasSyncedLyrics: nil, score: 0.5, payload: .netease(songID: 2)
+        )
+
+        let releaseAutomatic = AsyncGate()
+        let releasePick = AsyncGate()
+        let lrclib = StubLyricsProvider(id: .lrclib, handler: { _ in
+            await releaseAutomatic.wait()
+            return autoDoc
+        })
+        let netease = StubLyricsProvider(
+            id: .netease,
+            handler: { _ in nil },
+            fetchCandidateHandler: { _, _ in throw LyricsProviderError.httpError(provider: .netease, statusCode: 503) }
+        )
+        let kugou = StubLyricsProvider(
+            id: .kugou,
+            handler: { _ in nil },
+            fetchCandidateHandler: { _, _ in
+                await releasePick.wait()
+                return pickedDoc
+            }
+        )
+        bridge.setSnapshot(PlaybackSnapshot(status: .playing, track: track, position: 5, isSpotifyRunning: true))
+
+        let model = AppModel(
+            monitor: SpotifyPlaybackMonitor(bridge: bridge),
+            lyricsService: LyricsService(providers: [lrclib, netease, kugou], cache: makeLyricsCache()),
+            networkMonitor: MockNetworkMonitor(),
+            userDefaults: makeIsolatedDefaults(),
+            initialUpdateCheckDelayNanoseconds: 3_600_000_000_000
+        )
+        model.settings.autoCheckUpdates = false
+        model.start()
+        defer {
+            releaseAutomatic.open()
+            releasePick.open()
+            model.stop()
+        }
+
+        let isLoading = await waitUntil { model.lyricsState == .loading }
+        XCTAssertTrue(isLoading)
+
+        // 1. A failing choice while the automatic lookup is still running keeps that lookup alive.
+        let failed = await model.applyLyricsCandidate(badCandidate)
+        XCTAssertFalse(failed)
+        XCTAssertEqual(model.lyricsState, .loading, "Automatic lookup must still be in flight")
+
+        // 2. Closing the picker while a choice is being applied does not discard the choice.
+        let applyTask = Task { await model.applyLyricsCandidate(goodCandidate) }
+        let applying = await waitUntil { model.applyingCandidateID == goodCandidate.id }
+        XCTAssertTrue(applying)
+        model.clearCandidateSearch()
+        releasePick.open()
+        let applied = await applyTask.value
+        XCTAssertTrue(applied)
+        XCTAssertEqual(model.lyricsState.document?.provider, .kugou)
+        XCTAssertEqual(model.lyricsState.document?.isUserSelected, true)
+
+        // 3. The cancelled automatic lookup finishing later must not overwrite the choice.
+        releaseAutomatic.open()
+        try? await Task.sleep(nanoseconds: 80_000_000)
+        XCTAssertEqual(model.lyricsState.document?.provider, .kugou)
+
+        // 4. Re-matching a manual choice forgets it and returns to automatic matching.
+        model.reloadCurrentLyrics()
+        let rematched = await waitUntil {
+            model.lyricsState.document?.provider == .lrclib && model.lyricsState.document?.isUserSelected == false
+        }
+        XCTAssertTrue(rematched, "Re-match must clear the manual choice and load automatic lyrics")
+    }
+
+    // MARK: - Overlapping Update Checks
+
+    func testBackgroundUpdateCheckNeverCancelsOrHidesUserCheck() async {
+        let requestCount = OSAllocatedUnfairLock(initialState: 0)
+        let releaseJSON = """
+        {"tag_name": "v0.1.0", "name": "Lyrift 0.1.0", "body": "", "html_url": "https://github.com/JoyceMkm/Lyrift/releases/tag/v0.1.0", "assets": []}
+        """
+        let session = makeMockURLSession { request in
+            requestCount.withLock { $0 += 1 }
+            Thread.sleep(forTimeInterval: 0.15)
+            let response = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!
+            return (response, Data(releaseJSON.utf8))
+        }
+        let model = AppModel(
+            monitor: SpotifyPlaybackMonitor(bridge: MockSpotifyBridge()),
+            lyricsService: LyricsService(providers: [], cache: makeLyricsCache()),
+            updateService: UpdateService(session: session),
+            networkMonitor: MockNetworkMonitor(),
+            userDefaults: makeIsolatedDefaults(),
+            currentVersionProvider: { SemanticVersion(major: 0, minor: 2, patch: 0) }
+        )
+
+        // User check, then a background check fires while it is still running.
+        model.checkForUpdates(silent: false)
+        model.checkForUpdates(silent: true)
+        XCTAssertEqual(model.updateState, .checking)
+        let finished = await waitUntil {
+            if case .upToDate = model.updateState { return true }
+            return false
+        }
+        XCTAssertTrue(finished, "User check must complete instead of being cancelled and stuck at .checking")
+        XCTAssertEqual(requestCount.withLock { $0 }, 1)
+
+        // Background check running, then the user asks: the running check reports to the user.
+        model.dismissUpdateError()
+        model.checkForUpdates(silent: true)
+        model.checkForUpdates(silent: false)
+        XCTAssertEqual(model.updateState, .checking)
+        let finishedAgain = await waitUntil {
+            if case .upToDate = model.updateState { return true }
+            return false
+        }
+        XCTAssertTrue(finishedAgain)
+        XCTAssertEqual(requestCount.withLock { $0 }, 2)
+    }
 }

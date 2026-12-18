@@ -279,6 +279,10 @@ public final class LRCLIBProvider: LyricsProvider {
     }
 
     public static func convertRecord(_ record: LRCLIBRecord, for track: Track) -> LyricsDocument? {
+        convertRecordIgnoringDuration(record, for: track)?.withSourceDuration(record.duration)
+    }
+
+    private static func convertRecordIgnoringDuration(_ record: LRCLIBRecord, for track: Track) -> LyricsDocument? {
         if record.instrumental == true {
             return LyricsDocument(
                 trackID: track.id,

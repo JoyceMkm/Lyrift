@@ -49,6 +49,9 @@ public struct LyricsDocument: Codable, Equatable, Sendable {
     public let lrcOffset: TimeInterval
     public let fetchedAt: Date
     public let isUserSelected: Bool
+    /// Duration of the recording the lyrics were timed against, as reported by the provider.
+    /// Lyrics timed against a different edit (longer intro, radio edit) drift by a constant amount.
+    public let sourceDuration: TimeInterval?
 
     public init(
         trackID: String,
@@ -60,7 +63,8 @@ public struct LyricsDocument: Codable, Equatable, Sendable {
         plainText: String? = nil,
         lrcOffset: TimeInterval = 0,
         fetchedAt: Date = Date(),
-        isUserSelected: Bool = false
+        isUserSelected: Bool = false,
+        sourceDuration: TimeInterval? = nil
     ) {
         self.trackID = trackID
         self.trackName = trackName
@@ -72,6 +76,7 @@ public struct LyricsDocument: Codable, Equatable, Sendable {
         self.lrcOffset = lrcOffset
         self.fetchedAt = fetchedAt
         self.isUserSelected = isUserSelected
+        self.sourceDuration = sourceDuration.flatMap { $0.isFinite && $0 > 0 ? $0 : nil }
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -85,6 +90,7 @@ public struct LyricsDocument: Codable, Equatable, Sendable {
         case lrcOffset
         case fetchedAt
         case isUserSelected
+        case sourceDuration
     }
 
     public init(from decoder: Decoder) throws {
@@ -99,9 +105,26 @@ public struct LyricsDocument: Codable, Equatable, Sendable {
         self.lrcOffset = try container.decodeIfPresent(TimeInterval.self, forKey: .lrcOffset) ?? 0
         self.fetchedAt = try container.decode(Date.self, forKey: .fetchedAt)
         self.isUserSelected = try container.decodeIfPresent(Bool.self, forKey: .isUserSelected) ?? false
+        self.sourceDuration = try container.decodeIfPresent(TimeInterval.self, forKey: .sourceDuration)
+            .flatMap { $0.isFinite && $0 > 0 ? $0 : nil }
     }
 
     public func markingUserSelected(_ selected: Bool = true) -> LyricsDocument {
+        copy(isUserSelected: selected, sourceDuration: sourceDuration)
+    }
+
+    /// Returns a copy annotated with the provider-reported duration of the matched recording.
+    public func withSourceDuration(_ duration: TimeInterval?) -> LyricsDocument {
+        copy(isUserSelected: isUserSelected, sourceDuration: duration)
+    }
+
+    /// Absolute difference between the matched recording and `trackDuration`, or `nil` if either is unknown.
+    public func durationMismatch(against trackDuration: TimeInterval) -> TimeInterval? {
+        guard let sourceDuration, trackDuration > 0 else { return nil }
+        return abs(sourceDuration - trackDuration)
+    }
+
+    private func copy(isUserSelected: Bool, sourceDuration: TimeInterval?) -> LyricsDocument {
         LyricsDocument(
             trackID: trackID,
             trackName: trackName,
@@ -112,7 +135,8 @@ public struct LyricsDocument: Codable, Equatable, Sendable {
             plainText: plainText,
             lrcOffset: lrcOffset,
             fetchedAt: fetchedAt,
-            isUserSelected: selected
+            isUserSelected: isUserSelected,
+            sourceDuration: sourceDuration
         )
     }
 

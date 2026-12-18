@@ -171,6 +171,13 @@ public enum L10n {
             )
         }
 
+        public static func providerTimedOut(provider: String) -> String {
+            text(
+                en: "\(provider) did not respond in time",
+                zhHans: "\(provider) 响应超时"
+            )
+        }
+
         public static func providerInvalidResponse(provider: String) -> String {
             text(
                 en: "\(provider) returned an invalid response",
@@ -398,6 +405,9 @@ public enum L10n {
             text(en: "Lyrics sync automatically during playback", zhHans: "播放后自动同步歌词")
         }
         public static var reloadLyricsHelp: String { text(en: "Refetch lyrics", zhHans: "重新匹配歌词") }
+        public static var restoreAutomaticLyricsHelp: String {
+            text(en: "Forget manual choice and match automatically", zhHans: "放弃手动选择，恢复自动匹配")
+        }
         public static var resetOffsetHelp: String { text(en: "Click to reset offset", zhHans: "点击归零") }
 
         public static var showLyrics: String { text(en: "Show Lyrics", zhHans: "显示歌词") }

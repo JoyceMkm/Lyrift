@@ -356,7 +356,7 @@ struct MenuBarView: View {
                     pressedScale: 0.96
                 )
             )
-            .help("\(sourceLabel) · \(L10n.MenuBar.reloadLyricsHelp)")
+            .help("\(sourceLabel) · \(model.lyricsState.document?.isUserSelected == true ? L10n.MenuBar.restoreAutomaticLyricsHelp : L10n.MenuBar.reloadLyricsHelp)")
         } else {
             pillLabel
                 .padding(.horizontal, 6.5)

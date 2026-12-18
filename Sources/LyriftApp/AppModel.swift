@@ -69,6 +69,11 @@ public final class NWNetworkPathMonitor: NetworkPathMonitoring, @unchecked Senda
     }
 }
 
+private struct UpdateCheckRequest {
+    let id: UInt64
+    var isSilent: Bool
+}
+
 @MainActor
 @Observable
 public final class AppModel {
@@ -238,6 +243,8 @@ public final class AppModel {
     private var renderTimer: Timer?
     private var positionEstimator = PlaybackPositionEstimator()
     private var activeTrackKey: String?
+    private var inFlightUpdateCheck: UpdateCheckRequest?
+    private var updateCheckCounter: UInt64 = 0
     private var candidateSearchGeneration: UInt64 = 0
     private var offsetRevision: UInt64 = 0
     private var hasResolvedOffsetForActiveTrack = false
@@ -320,6 +327,7 @@ public final class AppModel {
         clearCandidateSearch()
         updateTask?.cancel()
         updateTask = nil
+        inFlightUpdateCheck = nil
         periodicUpdateTask?.cancel()
         periodicUpdateTask = nil
         cacheCountTask?.cancel()
@@ -423,7 +431,22 @@ public final class AppModel {
             stopRenderTimer()
             return
         }
-        fetchLyrics(for: track, forceRefresh: true)
+        guard lyricsState.document?.isUserSelected == true else {
+            fetchLyrics(for: track, forceRefresh: true)
+            return
+        }
+
+        // Re-matching a manual choice means going back to automatic matching.
+        let expectedTrackKey = track.cacheKey
+        lyricsTask?.cancel()
+        lyricsState = .loading
+        stopRenderTimer()
+        lyricsTask = Task { [weak self] in
+            guard let self else { return }
+            await self.lyricsService.clearUserSelection(for: track)
+            guard !Task.isCancelled, self.activeTrackKey == expectedTrackKey else { return }
+            self.fetchLyrics(for: track, forceRefresh: true)
+        }
     }
 
     // MARK: - Manual Lyrics Search & Candidate Selection
@@ -501,10 +524,8 @@ public final class AppModel {
         applyingCandidateID = candidate.id
         candidateSearchError = nil
 
-        // Cancel any in-flight automatic lyrics fetch so it cannot overwrite the user's choice.
-        lyricsTask?.cancel()
-        lyricsTask = nil
-
+        // The automatic lookup keeps running until the chosen lyrics are ready, so a choice that
+        // fails or is abandoned can never leave the lyrics stuck in `.loading`.
         do {
             let loadedOffset: TimeInterval?
             let document: LyricsDocument
@@ -520,22 +541,23 @@ public final class AppModel {
                 document = try await lyricsService.selectCandidate(candidate, for: track)
             }
 
-            guard !Task.isCancelled,
-                  activeTrackKey == expectedTrackKey,
-                  candidateSearchGeneration == expectedGeneration
-            else {
-                if applyingCandidateID == candidate.id {
-                    applyingCandidateID = nil
-                }
+            if applyingCandidateID == candidate.id {
+                applyingCandidateID = nil
+            }
+            // The choice is already saved for `track`. Closing the picker does not undo it;
+            // only a track change makes it irrelevant to what is on screen.
+            guard activeTrackKey == expectedTrackKey else {
                 return false
             }
+
+            lyricsTask?.cancel()
+            lyricsTask = nil
 
             if let loadedOffset, offsetRevision == capturedOffsetRevision {
                 userOffset = loadedOffset
                 hasResolvedOffsetForActiveTrack = true
             }
 
-            applyingCandidateID = nil
             lyricsState = .loaded(document, fromCache: false)
             recomputeCurrentFrame(force: true)
             await refreshCacheCount()
@@ -544,7 +566,7 @@ public final class AppModel {
             if applyingCandidateID == candidate.id {
                 applyingCandidateID = nil
             }
-            if error is CancellationError || Task.isCancelled {
+            if error is CancellationError {
                 return false
             }
             guard activeTrackKey == expectedTrackKey,
@@ -691,7 +713,22 @@ public final class AppModel {
 
     public func checkForUpdates(silent: Bool = false) {
         if case .installing = updateState { return }
+
+        if var inFlight = inFlightUpdateCheck {
+            // Never restart a check that is already running: a background check must not cancel the
+            // one the user started, and a user check simply takes over the running background one.
+            if !silent && inFlight.isSilent {
+                inFlight.isSilent = false
+                inFlightUpdateCheck = inFlight
+                updateState = .checking
+            }
+            return
+        }
+
         updateTask?.cancel()
+        updateCheckCounter &+= 1
+        let checkID = updateCheckCounter
+        inFlightUpdateCheck = UpdateCheckRequest(id: checkID, isSilent: silent)
 
         if !silent {
             updateState = .checking
@@ -700,25 +737,31 @@ public final class AppModel {
         let current = currentVersion
         updateTask = Task { [weak self] in
             guard let self else { return }
+            let outcome: Result<UpdateCheckResult, Error>
             do {
-                let result = try await self.updateService.checkForUpdates(
+                outcome = .success(try await self.updateService.checkForUpdates(
                     currentVersion: current,
                     repository: UpdateService.defaultRepository
-                )
-                guard !Task.isCancelled else { return }
-                switch result {
-                case .updateAvailable(let release):
-                    self.lastCheckedReleaseURL = release.htmlURL
-                    self.updateState = .available(release)
-                case .upToDate(_, let latest):
-                    if !silent {
-                        self.updateState = .upToDate("v\(latest.description)")
-                    }
-                }
+                ))
             } catch {
-                guard !Task.isCancelled else { return }
+                outcome = .failure(error)
+            }
+
+            guard let request = self.inFlightUpdateCheck, request.id == checkID else { return }
+            self.inFlightUpdateCheck = nil
+            guard !Task.isCancelled else { return }
+
+            switch outcome {
+            case .success(.updateAvailable(let release)):
+                self.lastCheckedReleaseURL = release.htmlURL
+                self.updateState = .available(release)
+            case .success(.upToDate(_, let latest)):
+                if !request.isSilent {
+                    self.updateState = .upToDate("v\(latest.description)")
+                }
+            case .failure(let error):
                 Self.logger.error("Update check failed: \(error.localizedDescription, privacy: .public)")
-                if !silent {
+                if !request.isSilent {
                     self.updateState = .failed(error.localizedDescription)
                 }
             }
@@ -735,6 +778,7 @@ public final class AppModel {
         }
 
         updateTask?.cancel()
+        inFlightUpdateCheck = nil
         updateState = .installing(release, .downloading(progress: 0))
 
         let targetAppURL = updateTargetAppURL
@@ -821,7 +865,7 @@ public final class AppModel {
             return
         }
 
-        Self.logger.info("Network connectivity restored; retrying failed lyrics fetch for '\(track.name, privacy: .public)'")
+        Self.logger.info("Network connectivity restored; retrying failed lyrics fetch for '\(track.name, privacy: .private)'")
         fetchLyrics(for: track, forceRefresh: false)
     }
 

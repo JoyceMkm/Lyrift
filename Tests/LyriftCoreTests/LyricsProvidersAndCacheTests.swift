@@ -1829,4 +1829,177 @@ final class LyricsProvidersAndCacheTests: XCTestCase {
         XCTAssertFalse(LyricsCache.isCacheCompatible(autoNetEase, with: .kugouFirst))
         XCTAssertTrue(LyricsCache.isCacheCompatible(autoNetEase, with: .neteaseFirst))
     }
+
+    // MARK: - Lookup Completion, Deadlines and Ranking
+
+    private func makeServiceCache() -> (LyricsCache, URL) {
+        let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        let cache = LyricsCache(
+            baseCacheDirectory: tempDir.appendingPathComponent("cache"),
+            baseSupportDirectory: tempDir.appendingPathComponent("support")
+        )
+        return (cache, tempDir)
+    }
+
+    private func syncedDocument(for track: Track, provider: LyricsProviderID, sourceDuration: TimeInterval?) -> LyricsDocument {
+        LyricsDocument(
+            trackID: track.id, trackName: track.name, artistName: track.artist,
+            provider: provider, kind: .synced, lines: [LyricLine(time: 1, text: "\(provider.rawValue) line")],
+            sourceDuration: sourceDuration
+        )
+    }
+
+    func testLookupReturnsAsSoonAsTopProviderHasDurationMatchedSyncedLyrics() async {
+        let (cache, tempDir) = makeServiceCache()
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        let track = Track(id: "sp:track:early", name: "Early", artist: "Artist", duration: 200)
+        let lrclibDoc = syncedDocument(for: track, provider: .lrclib, sourceDuration: 201)
+        let lrclib = StubLyricsProvider(id: .lrclib) { _ in lrclibDoc }
+        let slow = StubLyricsProvider(id: .netease) { _ in
+            try await Task.sleep(nanoseconds: 10_000_000_000)
+            return nil
+        }
+        let service = LyricsService(providers: [lrclib, slow], cache: cache)
+
+        let started = Date()
+        let result = await service.fetchLyrics(for: track, preference: .auto)
+        XCTAssertEqual(result.document?.provider, .lrclib)
+        XCTAssertLessThan(Date().timeIntervalSince(started), 2, "Slower providers must be cancelled, not awaited")
+    }
+
+    func testLookupPrefersLyricsTimedAgainstTheSameRecording() async {
+        let (cache, tempDir) = makeServiceCache()
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        let track = Track(id: "sp:track:edit", name: "Edit", artist: "Artist", duration: 200)
+        let differentEdit = syncedDocument(for: track, provider: .lrclib, sourceDuration: 212)
+        let sameEdit = syncedDocument(for: track, provider: .netease, sourceDuration: 201)
+        let service = LyricsService(
+            providers: [
+                StubLyricsProvider(id: .lrclib) { _ in differentEdit },
+                StubLyricsProvider(id: .netease) { _ in sameEdit }
+            ],
+            cache: cache
+        )
+
+        let result = await service.fetchLyrics(for: track, preference: .auto)
+        XCTAssertEqual(result.document?.provider, .netease, "A 12s longer edit drifts; the matching recording must win")
+        XCTAssertEqual(LyricsService.durationTier(differentEdit, for: track), 2)
+        XCTAssertEqual(LyricsService.durationTier(sameEdit, for: track), 0)
+    }
+
+    func testLookupDeadlinesReturnAvailableSyncedLyricsAndTimeOutHungProviders() async {
+        let (cache, tempDir) = makeServiceCache()
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        let track = Track(id: "sp:track:deadline", name: "Deadline", artist: "Artist", duration: 200)
+        let hung: @Sendable (Track) async throws -> LyricsDocument? = { _ in
+            try await Task.sleep(nanoseconds: 10_000_000_000)
+            return nil
+        }
+
+        // Top provider hangs; a lower provider has synced lyrics of unknown duration -> soft deadline returns it.
+        let unknownDuration = syncedDocument(for: track, provider: .netease, sourceDuration: nil)
+        let softService = LyricsService(
+            providers: [StubLyricsProvider(id: .lrclib, handler: hung), StubLyricsProvider(id: .netease) { _ in unknownDuration }],
+            cache: cache,
+            softDeadline: 0.15,
+            hardDeadline: 3
+        )
+        var started = Date()
+        let softResult = await softService.fetchLyrics(for: track, preference: .auto)
+        XCTAssertEqual(softResult.document?.provider, .netease)
+        XCTAssertLessThan(Date().timeIntervalSince(started), 1.5)
+
+        // Every provider hangs -> hard deadline reports a transient timeout that is never negatively cached.
+        let hardService = LyricsService(
+            providers: [StubLyricsProvider(id: .lrclib, handler: hung), StubLyricsProvider(id: .netease, handler: hung)],
+            cache: cache,
+            softDeadline: 0.1,
+            hardDeadline: 0.3
+        )
+        let otherTrack = Track(id: "sp:track:deadline2", name: "Hung", artist: "Artist", duration: 200)
+        started = Date()
+        let hardResult = await hardService.fetchLyrics(for: otherTrack, preference: .auto)
+        XCTAssertLessThan(Date().timeIntervalSince(started), 2)
+        guard case let .failed(message) = hardResult.status else {
+            return XCTFail("Expected .failed after the hard deadline, got \(hardResult.status)")
+        }
+        XCTAssertTrue(message.contains(LyricsProviderError.timedOut(provider: .lrclib).localizedDescription))
+        let negativelyCached = await cache.isNegativelyCached(for: otherTrack, preference: .auto)
+        XCTAssertFalse(negativelyCached)
+    }
+
+    func testPermanentProviderRejectionCombinedWithNotFoundIsCachedAsNotFound() async {
+        let (cache, tempDir) = makeServiceCache()
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        let track = Track(id: "sp:track:reject", name: "Reject", artist: "Artist", duration: 200)
+
+        let rejecting = LyricsService(
+            providers: [
+                StubLyricsProvider(id: .lrclib) { _ in nil },
+                StubLyricsProvider(id: .netease) { _ in
+                    throw LyricsProviderError.apiError(provider: .netease, code: -460, message: "Cheating")
+                }
+            ],
+            cache: cache
+        )
+        let rejected = await rejecting.fetchLyrics(for: track, preference: .auto)
+        XCTAssertEqual(rejected.status, .notFound)
+        let cachedNotFound = await cache.isNegativelyCached(for: track, preference: .auto)
+        XCTAssertTrue(cachedNotFound)
+
+        // A connectivity error alongside "not found" stays a retryable failure.
+        let offline = LyricsService(
+            providers: [
+                StubLyricsProvider(id: .lrclib) { _ in nil },
+                StubLyricsProvider(id: .netease) { _ in throw URLError(.notConnectedToInternet) }
+            ],
+            cache: cache
+        )
+        let otherTrack = Track(id: "sp:track:offline", name: "Offline", artist: "Artist", duration: 200)
+        let offlineResult = await offline.fetchLyrics(for: otherTrack, preference: .auto)
+        guard case .failed = offlineResult.status else {
+            return XCTFail("Connectivity errors must surface as .failed, got \(offlineResult.status)")
+        }
+    }
+
+    func testManualSelectionSurvivesCacheClearAndForcedRefreshUntilCleared() async throws {
+        let (cache, tempDir) = makeServiceCache()
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        let track = Track(id: "sp:track:keep", name: "Keep", artist: "Artist", duration: 200)
+        let automatic = syncedDocument(for: track, provider: .lrclib, sourceDuration: 200)
+        let picked = syncedDocument(for: track, provider: .kugou, sourceDuration: 200)
+        let candidate = LyricsSearchCandidate(
+            id: "kugou:9:k", provider: .kugou, title: track.name, artist: track.artist,
+            duration: 200, hasSyncedLyrics: true, score: 0.9, payload: .kugou(id: "9", accesskey: "k")
+        )
+        let service = LyricsService(
+            providers: [
+                StubLyricsProvider(id: .lrclib) { _ in automatic },
+                StubLyricsProvider(id: .kugou, handler: { _ in nil }, candidateFetchHandler: { _, _ in picked })
+            ],
+            cache: cache
+        )
+
+        _ = try await service.selectCandidate(candidate, for: track)
+        await service.clearCache()
+        let afterClear = await service.fetchLyrics(for: track, preference: .auto, forceRefresh: true)
+        XCTAssertEqual(afterClear.document?.provider, .kugou)
+        XCTAssertEqual(afterClear.document?.isUserSelected, true)
+
+        // A fresh cache instance (app relaunch) still finds the choice on disk.
+        let relaunched = LyricsService(
+            providers: [StubLyricsProvider(id: .lrclib) { _ in automatic }],
+            cache: LyricsCache(
+                baseCacheDirectory: tempDir.appendingPathComponent("cache"),
+                baseSupportDirectory: tempDir.appendingPathComponent("support")
+            )
+        )
+        let afterRelaunch = await relaunched.fetchLyrics(for: track, preference: .lrclibOnly)
+        XCTAssertEqual(afterRelaunch.document?.provider, .kugou)
+
+        await relaunched.clearUserSelection(for: track)
+        let rematched = await relaunched.fetchLyrics(for: track, preference: .auto)
+        XCTAssertEqual(rematched.document?.provider, .lrclib)
+        XCTAssertEqual(rematched.document?.isUserSelected, false)
+    }
 }

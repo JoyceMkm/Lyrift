@@ -12,6 +12,7 @@ public actor LyricsCache {
 
     private let lyricsDirectory: URL
     private let offsetsFileURL: URL
+    private let selectionsDirectory: URL
     private let encoder: JSONEncoder
     private let decoder: JSONDecoder
     private let maxMemoryEntries: Int
@@ -22,6 +23,8 @@ public actor LyricsCache {
     private var memoryAccessOrder: [String] = []
     private var negativeCache: [String: Date] = [:]
     private var offsets: [String: TimeInterval]?
+    private var memorySelections: [String: LyricsDocument] = [:]
+    private var knownMissingSelections: Set<String> = []
     private var cachedDiskEntryCount: Int?
 
     public init(
@@ -45,6 +48,7 @@ public actor LyricsCache {
 
         self.lyricsDirectory = cacheRoot.appendingPathComponent("lyrics", isDirectory: true)
         self.offsetsFileURL = supportRoot.appendingPathComponent("offsets.json", isDirectory: false)
+        self.selectionsDirectory = supportRoot.appendingPathComponent("selections", isDirectory: true)
 
         let encoder = JSONEncoder()
         encoder.dateEncodingStrategy = .iso8601
@@ -278,7 +282,77 @@ public actor LyricsCache {
         }
     }
 
+    // MARK: - Manual Selections
+
+    /// Manual lyrics choices live in Application Support, outside the evictable lyrics cache:
+    /// they never expire, are never evicted, and survive "Clear Cache".
+    public func loadUserSelection(for track: Track) -> LyricsDocument? {
+        let key = track.diskCacheKey
+        if let selected = memorySelections[key] {
+            return selected
+        }
+        if knownMissingSelections.contains(key) {
+            return nil
+        }
+        let url = selectionFileURL(forKey: key)
+        guard FileManager.default.fileExists(atPath: url.path) else {
+            rememberMissingSelection(key)
+            return nil
+        }
+        do {
+            let selected = try decoder.decode(LyricsDocument.self, from: Data(contentsOf: url))
+            memorySelections[key] = selected
+            return selected
+        } catch {
+            Self.logger.error("Failed to read/decode lyrics selection \(url.lastPathComponent, privacy: .public): \(error.localizedDescription, privacy: .public)")
+            return nil
+        }
+    }
+
+    public func saveUserSelection(_ document: LyricsDocument, for track: Track) {
+        let key = track.diskCacheKey
+        let selected = document.isUserSelected ? document : document.markingUserSelected(true)
+        memorySelections[key] = selected
+        knownMissingSelections.remove(key)
+        clearNegativeCache(forDiskKey: key)
+
+        do {
+            try FileManager.default.createDirectory(at: selectionsDirectory, withIntermediateDirectories: true)
+            try encoder.encode(selected).write(to: selectionFileURL(forKey: key), options: .atomic)
+        } catch {
+            Self.logger.error("Failed to save lyrics selection for \(key, privacy: .public): \(error.localizedDescription, privacy: .public)")
+        }
+    }
+
+    public func removeUserSelection(for track: Track) {
+        let key = track.diskCacheKey
+        memorySelections.removeValue(forKey: key)
+        rememberMissingSelection(key)
+        let url = selectionFileURL(forKey: key)
+        if FileManager.default.fileExists(atPath: url.path) {
+            do {
+                try FileManager.default.removeItem(at: url)
+            } catch {
+                Self.logger.error("Failed to remove lyrics selection \(url.lastPathComponent, privacy: .public): \(error.localizedDescription, privacy: .public)")
+            }
+        }
+        // Drop a pre-migration choice stored in the regular cache so it cannot be resurrected.
+        removeFromMemory(key: key)
+        removeDiskFiles(primaryKey: key, legacyKey: track.cacheKey)
+    }
+
     // MARK: - Private Helpers
+
+    private func selectionFileURL(forKey key: String) -> URL {
+        selectionsDirectory.appendingPathComponent("\(key).json", isDirectory: false)
+    }
+
+    private func rememberMissingSelection(_ key: String) {
+        if knownMissingSelections.count >= 4_096 {
+            knownMissingSelections.removeAll(keepingCapacity: true)
+        }
+        knownMissingSelections.insert(key)
+    }
 
     private func lyricsFileURL(forKey key: String) -> URL {
         lyricsDirectory.appendingPathComponent("\(key).json", isDirectory: false)

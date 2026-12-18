@@ -57,7 +57,8 @@ public final class KugouProvider: LyricsProvider {
         for candidate in ranked.prefix(3) {
             do {
                 guard let response = try await downloadLyric(id: candidate.id, accesskey: candidate.accesskey),
-                      let doc = Self.convertDownloadResponse(response, for: track)
+                      let doc = Self.convertDownloadResponse(response, for: track)?
+                          .withSourceDuration(candidate.duration.flatMap { $0 > 0 ? Double($0) / 1000.0 : nil })
                 else {
                     continue
                 }
@@ -142,7 +143,7 @@ public final class KugouProvider: LyricsProvider {
         guard let response = try await downloadLyric(id: lyricID, accesskey: accesskey) else {
             return nil
         }
-        return Self.convertDownloadResponse(response, for: track)
+        return Self.convertDownloadResponse(response, for: track)?.withSourceDuration(candidate.duration)
     }
 
     // MARK: - Networking

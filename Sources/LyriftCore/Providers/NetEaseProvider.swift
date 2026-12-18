@@ -58,7 +58,9 @@ public final class NetEaseProvider: LyricsProvider {
         for song in ranked.prefix(4) {
             do {
                 guard let lyricResponse = try await fetchSongLyric(songID: song.id) else { continue }
-                guard let doc = Self.convertLyricResponse(lyricResponse, for: track) else { continue }
+                guard let doc = Self.convertLyricResponse(lyricResponse, for: track)?
+                    .withSourceDuration(song.duration.flatMap { $0 > 0 ? Double($0) / 1000.0 : nil })
+                else { continue }
                 switch doc.kind {
                 case .synced:
                     return doc
@@ -133,7 +135,7 @@ public final class NetEaseProvider: LyricsProvider {
         guard let response = try await fetchSongLyric(songID: songID) else {
             return nil
         }
-        return Self.convertLyricResponse(response, for: track)
+        return Self.convertLyricResponse(response, for: track)?.withSourceDuration(candidate.duration)
     }
 
     private func searchSongs(query: String) async throws -> [NetEaseSong] {
