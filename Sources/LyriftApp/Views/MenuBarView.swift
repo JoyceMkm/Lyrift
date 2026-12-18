@@ -1120,6 +1120,8 @@ struct MenuBarView: View {
 
     private func openLyricsPicker() {
         guard canSearchLyrics else { return }
+        // Re-opening from a banner while the picker is already open must not discard the user's query.
+        guard !isLyricsPickerExpanded else { return }
         let defaultQuery = model.defaultCandidateSearchQuery()
         pickerQuery = defaultQuery
         withAnimation(reduceMotion ? LyriftMotion.micro : LyriftMotion.snappy) {
@@ -1610,8 +1612,13 @@ private struct MenuBarPillButtonStyle: ButtonStyle {
         @State private var isHovered = false
         @Environment(\.colorScheme) private var colorScheme
         @Environment(\.accessibilityReduceMotion) private var reduceMotion
+        @Environment(\.isEnabled) private var isEnabled
 
         private let shape = Capsule(style: .continuous)
+
+        /// Hover and press feedback only for buttons that can actually be used.
+        private var isHighlighted: Bool { isEnabled && isHovered }
+        private var isPressed: Bool { isEnabled && configuration.isPressed }
 
         var body: some View {
             configuration.label
@@ -1620,7 +1627,8 @@ private struct MenuBarPillButtonStyle: ButtonStyle {
                 .background(shape.fill(fillColor))
                 .overlay(shape.strokeBorder(strokeColor, lineWidth: 0.5))
                 .contentShape(shape)
-                .scaleEffect((configuration.isPressed && !reduceMotion) ? pressedScale : 1.0)
+                .opacity(isEnabled ? 1 : 0.45)
+                .scaleEffect((isPressed && !reduceMotion) ? pressedScale : 1.0)
                 .animation(reduceMotion ? LyriftMotion.micro : LyriftMotion.snappy, value: configuration.isPressed)
                 .animation(LyriftMotion.micro, value: isHovered)
                 .onHover { isHovered = $0 }
@@ -1629,21 +1637,21 @@ private struct MenuBarPillButtonStyle: ButtonStyle {
         private var fillColor: Color {
             let dark = colorScheme == .dark
             if let tint, isEmphasized {
-                if configuration.isPressed { return tint.opacity(dark ? 0.32 : 0.24) }
-                if isHovered { return tint.opacity(dark ? 0.26 : 0.19) }
+                if isPressed { return tint.opacity(dark ? 0.32 : 0.24) }
+                if isHighlighted { return tint.opacity(dark ? 0.26 : 0.19) }
                 return tint.opacity(dark ? 0.20 : 0.14)
             }
-            if configuration.isPressed { return Color.primary.opacity(0.13) }
-            if isHovered { return Color.primary.opacity(0.09) }
+            if isPressed { return Color.primary.opacity(0.13) }
+            if isHighlighted { return Color.primary.opacity(0.09) }
             return Color.primary.opacity(0.055)
         }
 
         private var strokeColor: Color {
             let dark = colorScheme == .dark
             if let tint, isEmphasized {
-                return tint.opacity(isHovered ? (dark ? 0.52 : 0.44) : (dark ? 0.38 : 0.32))
+                return tint.opacity(isHighlighted ? (dark ? 0.52 : 0.44) : (dark ? 0.38 : 0.32))
             }
-            return Color.primary.opacity(isHovered ? 0.17 : 0.09)
+            return Color.primary.opacity(isHighlighted ? 0.17 : 0.09)
         }
     }
 }

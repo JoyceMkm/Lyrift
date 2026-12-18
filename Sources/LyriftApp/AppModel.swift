@@ -685,8 +685,11 @@ public final class AppModel {
 
     public func refreshLaunchAtLoginStatus() {
         let updated = launchAtLoginService.status()
-        launchAtLoginStatus = updated
-        if updated == .enabled {
+        // Observation notifies on every assignment, so only write real changes.
+        if launchAtLoginStatus != updated {
+            launchAtLoginStatus = updated
+        }
+        if updated == .enabled, lastLaunchAtLoginError != nil {
             lastLaunchAtLoginError = nil
         }
     }

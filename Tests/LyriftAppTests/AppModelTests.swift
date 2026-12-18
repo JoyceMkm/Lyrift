@@ -1760,4 +1760,10 @@ final class AppModelTests: XCTestCase {
         XCTAssertTrue(finishedAgain)
         XCTAssertEqual(requestCount.withLock { $0 }, 2)
     }
+
+    func testOffsetStepperUsesFineStepAndShiftForCoarseStep() {
+        XCTAssertEqual(AppModel.offsetStep(for: []), 0.1, accuracy: 0.0001)
+        XCTAssertEqual(AppModel.offsetStep(for: [.shift]), 0.5, accuracy: 0.0001)
+        XCTAssertEqual(AppModel.offsetStep(for: [.option]), 0.1, accuracy: 0.0001)
+    }
 }

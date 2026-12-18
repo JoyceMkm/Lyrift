@@ -118,10 +118,7 @@ struct SettingsView: View {
     }
 
     private var closeWindowShortcutTitle: String {
-        if L10n.currentLanguage == .simplifiedChinese {
-            return "\(L10n.MenuBar.dismiss)\(L10n.Settings.sectionWindow)"
-        }
-        return "Close \(L10n.Settings.sectionWindow)"
+        L10n.Settings.shortcutCloseWindow
     }
 
     var body: some View {
@@ -143,7 +140,6 @@ struct SettingsView: View {
         )
         .task {
             await model.refreshCacheCount()
-            model.refreshLaunchAtLoginStatus()
         }
     }
 
@@ -173,31 +169,7 @@ struct SettingsView: View {
         return ZStack {
             previewWallpaperBackdrop(previewWallpaper)
 
-            VStack(spacing: 3.5) {
-                Text(previewPrimaryLine)
-                    .font(.lyriftFont(
-                        family: model.settings.fontFamily,
-                        size: CGFloat(min(32, model.settings.fontSize)),
-                        weight: model.settings.fontWeight
-                    ))
-                    .foregroundStyle(Color(rgba: model.settings.primaryColor))
-                    .lineLimit(1)
-                    .minimumScaleFactor(0.68)
-                    .lyriftTextEffect(model.settings.textEffect, isSecondary: false)
-
-                if let secondary = previewSecondaryLine, !secondary.isEmpty {
-                    Text(secondary)
-                        .font(.lyriftFont(
-                            family: model.settings.fontFamily,
-                            size: CGFloat(min(18, max(11.5, model.settings.fontSize * 0.62))),
-                            weight: .medium
-                        ))
-                        .foregroundStyle(Color(rgba: model.settings.secondaryColor))
-                        .lineLimit(1)
-                        .minimumScaleFactor(0.75)
-                        .lyriftTextEffect(model.settings.textEffect, isSecondary: true)
-                }
-            }
+            SettingsPreviewLyrics(model: model)
             .padding(.horizontal, model.settings.backdropStyle == .frostedPill ? 20 : 14)
             .padding(.vertical, model.settings.backdropStyle == .frostedPill ? 10 : 6)
             .background {
@@ -416,7 +388,7 @@ struct SettingsView: View {
                         .frame(width: 24)
                         .accessibilityHidden(true)
 
-                    Picker("", selection: $model.settings.fontFamily) {
+                    Picker(L10n.Settings.font, selection: $model.settings.fontFamily) {
                         ForEach(LyricsFontFamily.allCases) { family in
                             Text(family.title)
                                 .font(.lyriftFont(family: family, size: 13, weight: .medium))
@@ -464,6 +436,8 @@ struct SettingsView: View {
                         in: AppSettings.minFontSize...AppSettings.maxFontSize,
                         step: 1
                     )
+                    .accessibilityLabel(L10n.Settings.size)
+                    .accessibilityValue("\(Int(model.settings.fontSize)) pt")
                     Text("A")
                         .font(.system(size: 14.5, weight: .semibold, design: .rounded))
                         .foregroundStyle(.secondary)
@@ -493,13 +467,13 @@ struct SettingsView: View {
                         .fill(Color.primary.opacity(0.12))
                         .frame(width: 0.75, height: 14)
 
-                    ColorPicker("", selection: primaryColorBinding, supportsOpacity: true)
+                    ColorPicker(L10n.Settings.primaryLyric, selection: primaryColorBinding, supportsOpacity: true)
                         .labelsHidden()
                 }
             }
 
             settingsRow(icon: "swatchpalette.fill", color: .purple, title: L10n.Settings.secondaryLyric) {
-                ColorPicker("", selection: secondaryColorBinding, supportsOpacity: true)
+                ColorPicker(L10n.Settings.secondaryLyric, selection: secondaryColorBinding, supportsOpacity: true)
                     .labelsHidden()
             }
 
@@ -514,7 +488,7 @@ struct SettingsView: View {
             }
 
             settingsRow(icon: "character.book.closed.fill", color: .mint, title: L10n.Settings.showTranslation) {
-                Toggle("", isOn: $model.settings.showTranslation)
+                Toggle(L10n.Settings.showTranslation, isOn: $model.settings.showTranslation)
                     .labelsHidden()
                     .toggleStyle(.switch)
             }
@@ -538,6 +512,8 @@ struct SettingsView: View {
                             step: 0.05
                         )
                         .frame(width: 155)
+                        .accessibilityLabel(L10n.Settings.opacity)
+                        .accessibilityValue("\(Int((model.settings.backdropOpacity * 100).rounded()))%")
 
                         Text("\(Int((model.settings.backdropOpacity * 100).rounded()))%")
                             .font(.system(size: 11.5, weight: .medium, design: .rounded))
@@ -566,6 +542,8 @@ struct SettingsView: View {
                         step: 20
                     )
                     .frame(width: 155)
+                    .accessibilityLabel(L10n.Settings.maxWidth)
+                    .accessibilityValue("\(Int(model.settings.maxOverlayWidth)) pt")
 
                     Text("\(Int(model.settings.maxOverlayWidth)) pt")
                         .font(.system(size: 11.5, weight: .medium, design: .rounded))
@@ -588,7 +566,7 @@ struct SettingsView: View {
                     title: L10n.Settings.clickThrough,
                     subtitle: L10n.Settings.clickThroughHint
                 ) {
-                    Toggle("", isOn: $model.settings.isClickThroughLocked)
+                    Toggle(L10n.Settings.clickThrough, isOn: $model.settings.isClickThroughLocked)
                         .labelsHidden()
                         .toggleStyle(.switch)
                 }
@@ -598,7 +576,7 @@ struct SettingsView: View {
                     color: .purple,
                     title: L10n.Settings.showOverFullscreen
                 ) {
-                    Toggle("", isOn: $model.settings.showOverFullscreen)
+                    Toggle(L10n.Settings.showOverFullscreen, isOn: $model.settings.showOverFullscreen)
                         .labelsHidden()
                         .toggleStyle(.switch)
                 }
@@ -608,7 +586,7 @@ struct SettingsView: View {
                     color: .orange,
                     title: L10n.Settings.hideWhenPaused
                 ) {
-                    Toggle("", isOn: $model.settings.hideWhenPaused)
+                    Toggle(L10n.Settings.hideWhenPaused, isOn: $model.settings.hideWhenPaused)
                         .labelsHidden()
                         .toggleStyle(.switch)
                 }
@@ -705,7 +683,7 @@ struct SettingsView: View {
 
                     Spacer(minLength: 10)
 
-                    Toggle("", isOn: launchAtLoginBinding)
+                    Toggle(L10n.Settings.launchAtLogin, isOn: launchAtLoginBinding)
                         .labelsHidden()
                         .toggleStyle(.switch)
                         .disabled(model.launchAtLoginStatus == .unavailable)
@@ -718,7 +696,7 @@ struct SettingsView: View {
                     color: .pink,
                     title: L10n.Settings.lyricsSource
                 ) {
-                    Picker("", selection: $model.settings.providerPreference) {
+                    Picker(L10n.Settings.lyricsSource, selection: $model.settings.providerPreference) {
                         ForEach(ProviderPreference.allCases) { pref in
                             Text(pref.title).tag(pref)
                         }
@@ -843,7 +821,7 @@ struct SettingsView: View {
                     color: .blue,
                     title: L10n.Settings.autoCheckUpdates
                 ) {
-                    Toggle("", isOn: $model.settings.autoCheckUpdates)
+                    Toggle(L10n.Settings.autoCheckUpdates, isOn: $model.settings.autoCheckUpdates)
                         .labelsHidden()
                         .toggleStyle(.switch)
                 }
@@ -870,22 +848,6 @@ struct SettingsView: View {
     }
 
     // MARK: - Preview Line Semantics (Tested Compatibility Surface)
-
-    private var previewPrimaryLine: String {
-        if let line = model.currentFrame.currentLine?.text,
-           !line.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-        {
-            return line
-        }
-        return L10n.Settings.previewSamplePrimary
-    }
-
-    private var previewSecondaryLine: String? {
-        Self.resolvedPreviewSecondaryLine(
-            settings: model.settings,
-            currentFrame: model.currentFrame
-        )
-    }
 
     /// Mirrors `FloatingLyricsView` secondary-line semantics so `.singleLine` + `showTranslation`
     /// without an actual translation never falsely displays `nextLine`.
@@ -1182,6 +1144,56 @@ private struct StylePresetCard: View {
 
 // MARK: - Circular Color Swatch Button
 
+/// Live lyric text for the appearance preview. It lives in its own view so that a lyric line change
+/// re-renders only this text, not the whole appearance tab with its form controls.
+private struct SettingsPreviewLyrics: View {
+    let model: AppModel
+
+    var body: some View {
+        VStack(spacing: 3.5) {
+            Text(previewPrimaryLine)
+                .font(.lyriftFont(
+                    family: model.settings.fontFamily,
+                    size: CGFloat(min(32, model.settings.fontSize)),
+                    weight: model.settings.fontWeight
+                ))
+                .foregroundStyle(Color(rgba: model.settings.primaryColor))
+                .lineLimit(1)
+                .minimumScaleFactor(0.68)
+                .lyriftTextEffect(model.settings.textEffect, isSecondary: false)
+
+            if let secondary = previewSecondaryLine, !secondary.isEmpty {
+                Text(secondary)
+                    .font(.lyriftFont(
+                        family: model.settings.fontFamily,
+                        size: CGFloat(min(18, max(11.5, model.settings.fontSize * 0.62))),
+                        weight: .medium
+                    ))
+                    .foregroundStyle(Color(rgba: model.settings.secondaryColor))
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.75)
+                    .lyriftTextEffect(model.settings.textEffect, isSecondary: true)
+            }
+        }
+    }
+
+    private var previewPrimaryLine: String {
+        if let line = model.currentFrame.currentLine?.text,
+           !line.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        {
+            return line
+        }
+        return L10n.Settings.previewSamplePrimary
+    }
+
+    private var previewSecondaryLine: String? {
+        SettingsView.resolvedPreviewSecondaryLine(
+            settings: model.settings,
+            currentFrame: model.currentFrame
+        )
+    }
+}
+
 private struct ColorSwatchButton: View {
     let preset: AccentColorPreset
     let isSelected: Bool
@@ -1241,6 +1253,8 @@ private struct ColorSwatchButton: View {
         }
         .animation(reduceMotion ? LyriftMotion.micro : LyriftMotion.snappy, value: isSelected)
         .help(preset.title)
+        .accessibilityLabel(preset.title)
+        .accessibilityAddTraits(isSelected ? .isSelected : [])
     }
 }
 
@@ -1297,8 +1311,8 @@ final class SettingsWindowController: NSObject, NSWindowDelegate, NSToolbarDeleg
     }
 
     func show() {
+        // Opening the window refreshes Launch at Login status via `AppModel.isSettingsWindowOpen`.
         model.isSettingsWindowOpen = true
-        model.refreshLaunchAtLoginStatus()
 
         if let window {
             refreshToolbarAppearance(on: window)
@@ -1357,7 +1371,7 @@ final class SettingsWindowController: NSObject, NSWindowDelegate, NSToolbarDeleg
         }
 
         if tab == .general {
-            model.refreshLaunchAtLoginStatus()
+            // The General tab refreshes Launch at Login status in its own `onAppear`.
             Task { [weak model] in
                 await model?.refreshCacheCount()
             }

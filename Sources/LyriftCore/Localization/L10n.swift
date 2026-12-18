@@ -32,8 +32,12 @@ public enum L10n {
         set { overrideLock.withLock { $0 = newValue } }
     }
 
+    /// Resolved once per launch: macOS apps pick up a language change on relaunch, so re-reading
+    /// `Locale.preferredLanguages` for every string rendered in a view body is wasted work.
+    private static let systemLanguage = AppLanguage.resolve()
+
     public static var currentLanguage: AppLanguage {
-        overrideLanguage ?? AppLanguage.resolve()
+        overrideLanguage ?? systemLanguage
     }
 
     public static func text(en: String, zhHans: String, language: AppLanguage? = nil) -> String {
@@ -553,6 +557,9 @@ public enum L10n {
         }
         public static var shortcutTemporaryDrag: String {
             text(en: "Temporarily Interact with Lyrics", zhHans: "临时交互 / 拖动歌词")
+        }
+        public static var shortcutCloseWindow: String {
+            text(en: "Close Window", zhHans: "关闭窗口")
         }
         public static var shortcutHoldOption: String { text(en: "Hold ⌥", zhHans: "按住 ⌥") }
 

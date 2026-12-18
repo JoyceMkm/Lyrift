@@ -93,12 +93,6 @@ extension Color {
     }
 }
 
-extension View {
-    func lyricsTextEffect(_ effect: TextEffectStyle, isSecondary: Bool = false) -> some View {
-        lyriftTextEffect(effect, isSecondary: isSecondary)
-    }
-}
-
 /// Casts an outer-only floating elevation shadow behind a translucent `.behindWindow` glass surface
 /// using a cached CoreAnimation `CALayer` + `evenOdd` cutout mask instead of a SwiftUI
 /// `.compositingGroup()` + `.blendMode(.destinationOut)` offscreen pass.
@@ -393,37 +387,43 @@ struct FloatingLyricsView: View {
         let lyricAnimation = reduceMotion ? LyriftMotion.micro : LyriftMotion.gentle
 
         VStack(spacing: 5) {
-            Text(primaryText)
-                .id(primaryTransitionID)
-                .font(.lyriftFont(
-                    family: model.settings.fontFamily,
-                    size: CGFloat(model.settings.fontSize),
-                    weight: model.settings.fontWeight
-                ))
-                .tracking(primaryTracking)
-                .lineSpacing(2)
-                .foregroundStyle(primaryColor)
-                .multilineTextAlignment(.center)
-                .lineLimit(2)
-                .minimumScaleFactor(0.75)
-                .lyriftTextEffect(model.settings.textEffect, isSecondary: false)
-                .transition(primaryLineTransition)
-
-            if let secondary = secondaryText, !secondary.isEmpty {
-                Text(secondary)
-                    .id(secondaryTransitionID)
+            // Each row is a ZStack so the outgoing and incoming line overlap during the transition
+            // instead of stacking vertically, which briefly doubled the pill height and clipped it.
+            ZStack {
+                Text(primaryText)
+                    .id(primaryTransitionID)
                     .font(.lyriftFont(
                         family: model.settings.fontFamily,
-                        size: CGFloat(max(12, model.settings.fontSize * 0.62)),
-                        weight: .medium
+                        size: CGFloat(model.settings.fontSize),
+                        weight: model.settings.fontWeight
                     ))
-                    .tracking(secondaryTracking)
-                    .foregroundStyle(isLyricsFailed ? Color.orange.opacity(0.92) : secondaryColor)
+                    .tracking(primaryTracking)
+                    .lineSpacing(2)
+                    .foregroundStyle(primaryColor)
                     .multilineTextAlignment(.center)
-                    .lineLimit(1)
-                    .truncationMode(.tail)
-                    .lyriftTextEffect(model.settings.textEffect, isSecondary: true)
-                    .transition(secondaryLineTransition)
+                    .lineLimit(2)
+                    .minimumScaleFactor(0.75)
+                    .lyriftTextEffect(model.settings.textEffect, isSecondary: false)
+                    .transition(primaryLineTransition)
+            }
+
+            if let secondary = secondaryText, !secondary.isEmpty {
+                ZStack {
+                    Text(secondary)
+                        .id(secondaryTransitionID)
+                        .font(.lyriftFont(
+                            family: model.settings.fontFamily,
+                            size: CGFloat(max(12, model.settings.fontSize * 0.62)),
+                            weight: .medium
+                        ))
+                        .tracking(secondaryTracking)
+                        .foregroundStyle(isLyricsFailed ? Color.orange.opacity(0.92) : secondaryColor)
+                        .multilineTextAlignment(.center)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                        .lyriftTextEffect(model.settings.textEffect, isSecondary: true)
+                        .transition(secondaryLineTransition)
+                }
             }
         }
         // Scope lyric-line animations strictly to the text container so glass materials

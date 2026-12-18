@@ -994,6 +994,7 @@ public struct LyriftStepperPill: View {
             .buttonStyle(.lyriftTactile(shape: .capsule, tone: tone, pressedScale: 0.94))
             .disabled(isDecrementDisabled)
             .help(decrementHelp)
+            .accessibilityLabel(decrementHelp)
 
             hairlineDivider
 
@@ -1003,6 +1004,8 @@ public struct LyriftStepperPill: View {
                 }
                 .buttonStyle(.lyriftTactile(shape: .rounded(4), tone: tone, pressedScale: 0.94))
                 .help(resetHelp)
+                .accessibilityLabel(resetHelp)
+                .accessibilityValue(valueText)
             } else {
                 valueLabel
             }
@@ -1018,6 +1021,7 @@ public struct LyriftStepperPill: View {
             .buttonStyle(.lyriftTactile(shape: .capsule, tone: tone, pressedScale: 0.94))
             .disabled(isIncrementDisabled)
             .help(incrementHelp)
+            .accessibilityLabel(incrementHelp)
         }
         .padding(.horizontal, 1)
         .background(Capsule(style: .continuous).fill(containerFill))
