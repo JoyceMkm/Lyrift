@@ -368,9 +368,9 @@ public enum L10n {
         public static var retryLyricsHelp: String { text(en: "Retry Lyrics", zhHans: "重试获取歌词") }
         public static var decreaseFontSizeHelp: String { text(en: "Decrease Font Size (⌘-)", zhHans: "缩小 (⌘-)") }
         public static var increaseFontSizeHelp: String { text(en: "Increase Font Size (⌘+)", zhHans: "放大 (⌘+)") }
-        public static var delayLyricsHelp: String { text(en: "Delay lyrics by 0.5s", zhHans: "歌词延后 0.5 秒") }
+        public static var delayLyricsHelp: String { text(en: "Delay lyrics by 0.1s (⇧ 0.5s)", zhHans: "歌词延后 0.1 秒（按住 ⇧ 为 0.5 秒）") }
         public static var resetOffsetHelp: String { text(en: "Reset timing offset", zhHans: "重置时间偏移") }
-        public static var advanceLyricsHelp: String { text(en: "Advance lyrics by 0.5s", zhHans: "歌词提前 0.5 秒") }
+        public static var advanceLyricsHelp: String { text(en: "Advance lyrics by 0.1s (⇧ 0.5s)", zhHans: "歌词提前 0.1 秒（按住 ⇧ 为 0.5 秒）") }
         public static var openSettingsHelp: String { text(en: "Settings (⌘,)", zhHans: "设置 (⌘,)") }
         public static var releaseOptionToRelockHelp: String {
             text(en: "Release ⌥ to restore click-through", zhHans: "松开 ⌥ 恢复穿透")

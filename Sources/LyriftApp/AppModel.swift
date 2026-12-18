@@ -236,6 +236,7 @@ public final class AppModel {
     private var offsetSaveTask: Task<Void, Never>?
     private var hasPendingSettingsSave = false
     private var renderTimer: Timer?
+    private var positionEstimator = PlaybackPositionEstimator()
     private var activeTrackKey: String?
     private var candidateSearchGeneration: UInt64 = 0
     private var offsetRevision: UInt64 = 0
@@ -253,7 +254,7 @@ public final class AppModel {
         settingsSaveDebounceNanoseconds: UInt64 = AppModel.defaultSettingsSaveDebounceNanoseconds,
         initialUpdateCheckDelayNanoseconds: UInt64 = AppModel.defaultInitialUpdateCheckDelayNanoseconds,
         periodicUpdateCheckIntervalNanoseconds: UInt64 = AppModel.defaultPeriodicUpdateCheckIntervalNanoseconds,
-        now: @escaping @Sendable () -> Date = Date.init,
+        now: @escaping @Sendable () -> Date = PlaybackClock.now,
         currentVersionProvider: @escaping @Sendable () -> SemanticVersion = AppModel.defaultBundleVersion,
         updateTargetAppURL: URL = Bundle.main.bundleURL,
         terminateApp: @escaping @MainActor () -> Void = { NSApplication.shared.terminate(nil) },
@@ -579,6 +580,14 @@ public final class AppModel {
         }
     }
 
+    /// Offset change for one click on the offset stepper: 0.1s, or 0.5s while ⇧ is held.
+    public static let fineOffsetStep: TimeInterval = 0.1
+    public static let coarseOffsetStep: TimeInterval = 0.5
+
+    public static func offsetStep(for modifiers: NSEvent.ModifierFlags) -> TimeInterval {
+        modifiers.contains(.shift) ? coarseOffsetStep : fineOffsetStep
+    }
+
     public func adjustOffset(by delta: TimeInterval) {
         guard let track = snapshot.track, track.isMusicTrack else { return }
         let updated = ((userOffset + delta) * 100).rounded() / 100
@@ -829,6 +838,7 @@ public final class AppModel {
         case .snapshot(let newSnapshot):
             let previousTrackKey = activeTrackKey
             snapshot = newSnapshot
+            positionEstimator.update(with: newSnapshot, at: now())
 
             if !isBaseOverlayVisible && isOptionKeyPressed {
                 isOptionKeyPressed = false
@@ -947,11 +957,11 @@ public final class AppModel {
         }
 
         let currentTime = now()
-        let position = snapshot.interpolatedPosition(at: currentTime)
+        let position = positionEstimator.position(at: currentTime)
         let nextFrame = LyricsSyncEngine.resolve(
             document: document,
             at: position,
-            userOffset: userOffset,
+            userOffset: userOffset + LyricsSyncEngine.defaultDisplayLeadTime,
             trackDuration: snapshot.track?.duration ?? 0
         )
 
@@ -965,13 +975,13 @@ public final class AppModel {
         }
 
         scheduleNextTransitionTimer(
-            currentPosition: position,
+            at: currentTime,
             nextTransitionTime: nextFrame.nextTransitionTime
         )
     }
 
     private func scheduleNextTransitionTimer(
-        currentPosition: TimeInterval,
+        at currentTime: Date,
         nextTransitionTime: TimeInterval?
     ) {
         stopRenderTimer()
@@ -979,12 +989,13 @@ public final class AppModel {
         guard snapshot.status == .playing,
               shouldDisplayOverlay,
               lyricsState.document?.kind == .synced,
-              let nextTransitionTime
+              let nextTransitionTime,
+              let timeUntilTransition = positionEstimator.timeUntil(position: nextTransitionTime, from: currentTime)
         else {
             return
         }
 
-        let delay = max(0.015, nextTransitionTime - currentPosition)
+        let delay = max(0.015, timeUntilTransition)
         scheduledRenderTimerInterval = delay
 
         let timer = Timer(timeInterval: delay, repeats: false) { [weak self] _ in

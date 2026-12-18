@@ -444,7 +444,7 @@ final class SpotifyMonitorTests: XCTestCase {
         let gotInitial = await collector.waitUntil { events, _ in !events.isEmpty }
         XCTAssertTrue(gotInitial)
 
-        // Small drift (0.10s < 0.35s threshold) should NOT trigger a snapshot emission.
+        // Small drift (0.10s < 0.12s threshold) should NOT trigger a snapshot emission.
         let smallDrift = PlaybackSnapshot(
             status: .playing,
             track: track,
@@ -457,9 +457,9 @@ final class SpotifyMonitorTests: XCTestCase {
         let pollsBeforeSeek = bridge.fetchCount
         let polledAgain = await waitForCondition { bridge.fetchCount >= pollsBeforeSeek + 2 }
         XCTAssertTrue(polledAgain)
-        XCTAssertEqual(collector.events.count, 1, "Small drift under 0.35s should not emit a new snapshot")
+        XCTAssertEqual(collector.events.count, 1, "Small drift under the resync threshold should not emit a new snapshot")
 
-        // Large seek (jump to 75.0s, well above 0.35s threshold) MUST trigger a resync snapshot.
+        // Large seek (jump to 75.0s, well above the threshold) MUST trigger a resync snapshot.
         let seeked = PlaybackSnapshot(
             status: .playing,
             track: track,
@@ -931,8 +931,8 @@ final class SpotifyMonitorTests: XCTestCase {
         XCTAssertEqual(defaults.playingActive.intervalNanoseconds, 1_500_000_000)
         XCTAssertEqual(defaults.playingActive.toleranceNanoseconds, 150_000_000)
 
-        XCTAssertEqual(defaults.playingBackground.intervalNanoseconds, 8_000_000_000)
-        XCTAssertEqual(defaults.playingBackground.toleranceNanoseconds, 500_000_000)
+        XCTAssertEqual(defaults.playingBackground.intervalNanoseconds, 3_000_000_000)
+        XCTAssertEqual(defaults.playingBackground.toleranceNanoseconds, 300_000_000)
 
         XCTAssertEqual(defaults.pausedOrStopped.intervalNanoseconds, 10_000_000_000)
         XCTAssertEqual(defaults.pausedOrStopped.toleranceNanoseconds, 1_000_000_000)
@@ -1272,6 +1272,52 @@ final class SpotifyMonitorTests: XCTestCase {
         XCTAssertEqual(AppleScriptSpotifyBridge.normalizeDuration(.infinity, position: 0), 0)
     }
 
+    func testBridgeTimestampsPositionAtRoundTripMidpoint() async throws {
+        let client = MockAppleEventClient()
+        client.setValue(.playbackStatus(.playing), for: .playerState)
+        client.setValue(.string("spotify:track:mid"), for: .trackID)
+        client.setValue(.string("Midpoint"), for: .trackName)
+        client.setValue(.string("Artist"), for: .trackArtist)
+        client.setValue(.string("Album"), for: .trackAlbum)
+        client.setValue(.double(200), for: .trackDuration)
+        client.setValue(.double(42.0), for: .playerPosition)
+
+        let t0 = Date(timeIntervalSinceReferenceDate: 1_000)
+        let clock = ScriptedClock([t0, t0.addingTimeInterval(0.08)])
+        let bridge = AppleScriptSpotifyBridge(client: client, runningPIDProvider: { 1 }, clock: clock.next)
+
+        let snapshot = try await bridge.fetchSnapshot()
+        XCTAssertEqual(snapshot.position, 42.0, accuracy: 0.0001)
+        XCTAssertEqual(snapshot.capturedAt.timeIntervalSince(t0), 0.04, accuracy: 0.0001,
+                       "Position must be timestamped at the midpoint of the Apple Event round trip")
+        XCTAssertEqual(snapshot.positionUncertainty, 0.04, accuracy: 0.0001)
+        XCTAssertEqual(client.queriedProperties.filter { $0 == .playerPosition }.count, 1)
+    }
+
+    func testBridgeResamplesSlowPositionReadAndKeepsTighterSample() async throws {
+        let client = MockAppleEventClient()
+        client.setValue(.playbackStatus(.playing), for: .playerState)
+        client.setValue(.string("spotify:track:slow"), for: .trackID)
+        client.setValue(.string("Slow"), for: .trackName)
+        client.setValue(.string("Artist"), for: .trackArtist)
+        client.setValue(.string("Album"), for: .trackAlbum)
+        client.setValue(.double(200), for: .trackDuration)
+        client.setValue(.double(10.0), for: .playerPosition)
+
+        let t0 = Date(timeIntervalSinceReferenceDate: 2_000)
+        // First read takes 0.5s (Spotify busy), second read 0.06s.
+        let clock = ScriptedClock([
+            t0, t0.addingTimeInterval(0.5),
+            t0.addingTimeInterval(1.0), t0.addingTimeInterval(1.06)
+        ])
+        let bridge = AppleScriptSpotifyBridge(client: client, runningPIDProvider: { 1 }, clock: clock.next)
+
+        let snapshot = try await bridge.fetchSnapshot()
+        XCTAssertEqual(client.queriedProperties.filter { $0 == .playerPosition }.count, 2)
+        XCTAssertEqual(snapshot.capturedAt.timeIntervalSince(t0), 1.03, accuracy: 0.0001)
+        XCTAssertEqual(snapshot.positionUncertainty, 0.03, accuracy: 0.0001)
+    }
+
     func testBridgeTwoTierLightweightPollingAndNoArtwork() async throws {
         let client = MockAppleEventClient()
         client.setValue(.playbackStatus(.playing), for: .playerState)
@@ -1459,5 +1505,23 @@ final class SpotifyMonitorTests: XCTestCase {
             try? await Task.sleep(nanoseconds: 10_000_000)
         }
         return condition()
+    }
+}
+
+
+/// Returns pre-scripted timestamps in order, then keeps returning the last one.
+private final class ScriptedClock: Sendable {
+    private let state: OSAllocatedUnfairLock<[Date]>
+
+    init(_ dates: [Date]) {
+        state = OSAllocatedUnfairLock(initialState: dates)
+    }
+
+    var next: @Sendable () -> Date {
+        { [state] in
+            state.withLock { dates in
+                dates.count > 1 ? dates.removeFirst() : dates[0]
+            }
+        }
     }
 }

@@ -664,9 +664,9 @@ struct MenuBarView: View {
                         incrementHelp: L10n.Overlay.advanceLyricsHelp,
                         isDecrementDisabled: model.userOffset <= -15,
                         isIncrementDisabled: model.userOffset >= 15,
-                        onDecrement: { model.adjustOffset(by: -0.5) },
+                        onDecrement: { model.adjustOffset(by: -AppModel.offsetStep(for: NSEvent.modifierFlags)) },
                         onReset: { model.resetOffset() },
-                        onIncrement: { model.adjustOffset(by: 0.5) }
+                        onIncrement: { model.adjustOffset(by: AppModel.offsetStep(for: NSEvent.modifierFlags)) }
                     )
                 }
                 .transition(bannerTransition)

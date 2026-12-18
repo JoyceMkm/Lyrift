@@ -10,33 +10,39 @@ public struct PlaybackSnapshot: Equatable, Sendable {
     public let status: PlaybackStatus
     public let track: Track?
     public let position: TimeInterval
+    /// Moment `position` was valid, on the `PlaybackClock` timeline.
     public let capturedAt: Date
     public let isSpotifyRunning: Bool
+    /// Half of the Apple Event round trip that produced `position` (seconds). `0` when the
+    /// position came from a notification or is otherwise exact.
+    public let positionUncertainty: TimeInterval
 
     public init(
         status: PlaybackStatus,
         track: Track?,
         position: TimeInterval,
-        capturedAt: Date = Date(),
-        isSpotifyRunning: Bool = true
+        capturedAt: Date = PlaybackClock.now(),
+        isSpotifyRunning: Bool = true,
+        positionUncertainty: TimeInterval = 0
     ) {
         self.status = status
         self.track = track
         self.position = position.isFinite ? max(0, position) : 0
         self.capturedAt = capturedAt
         self.isSpotifyRunning = isSpotifyRunning
+        self.positionUncertainty = positionUncertainty.isFinite ? max(0, positionUncertainty) : 0
     }
 
     public static let idle = PlaybackSnapshot(
         status: .stopped,
         track: nil,
         position: 0,
-        capturedAt: Date(),
+        capturedAt: PlaybackClock.now(),
         isSpotifyRunning: false
     )
 
     /// Computes smoothly interpolated playback position at `now`.
-    public func interpolatedPosition(at now: Date = Date()) -> TimeInterval {
+    public func interpolatedPosition(at now: Date = PlaybackClock.now()) -> TimeInterval {
         guard status == .playing else {
             return position
         }

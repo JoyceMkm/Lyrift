@@ -69,6 +69,8 @@ protocol SpotifyAppleEventClient: Sendable {
 public final class AppleScriptSpotifyBridge: SpotifyBridgeProtocol, Sendable {
     public static let spotifyBundleIdentifier = "com.spotify.client"
     public static let defaultTimeout: TimeInterval = 1.5
+    /// Round trips slower than this make the position timestamp too uncertain, so it is re-read once.
+    static let slowPositionReadThreshold: TimeInterval = 0.12
 
     private static let logger = Logger(subsystem: "com.lyrift.app", category: "SpotifyBridge")
 
@@ -79,6 +81,7 @@ public final class AppleScriptSpotifyBridge: SpotifyBridgeProtocol, Sendable {
     )
     private let client: any SpotifyAppleEventClient
     private let runningPIDProvider: @Sendable () -> pid_t?
+    private let clock: @Sendable () -> Date
     private let timeout: TimeInterval
     private let cachedTrackLock = OSAllocatedUnfairLock<Track?>(initialState: nil)
 
@@ -195,11 +198,13 @@ public final class AppleScriptSpotifyBridge: SpotifyBridgeProtocol, Sendable {
     init(
         client: any SpotifyAppleEventClient,
         timeout: TimeInterval = AppleScriptSpotifyBridge.defaultTimeout,
-        runningPIDProvider: @escaping @Sendable () -> pid_t?
+        runningPIDProvider: @escaping @Sendable () -> pid_t?,
+        clock: @escaping @Sendable () -> Date = PlaybackClock.now
     ) {
         self.client = client
         self.timeout = timeout
         self.runningPIDProvider = runningPIDProvider
+        self.clock = clock
     }
 
     public func isSpotifyRunning() -> Bool {
@@ -252,15 +257,14 @@ public final class AppleScriptSpotifyBridge: SpotifyBridgeProtocol, Sendable {
 
             // Fast path: reuse cached metadata when current track ID matches a known non-empty track ID.
             if !trackID.isEmpty, let reusableTrack = resolveReusableTrack(for: trackID, hint: lastKnownTrack) {
-                let rawPosition = doubleValue(from: try client.getProperty(.playerPosition, targetPID: pid, timeout: timeout))
-                let capturedAt = Date()
-                let position = rawPosition.isFinite ? max(0, rawPosition) : 0
+                let sample = try samplePosition(pid: pid)
                 return PlaybackSnapshot(
                     status: status,
                     track: reusableTrack,
-                    position: position,
-                    capturedAt: capturedAt,
-                    isSpotifyRunning: true
+                    position: sample.position,
+                    capturedAt: sample.capturedAt,
+                    isSpotifyRunning: true,
+                    positionUncertainty: sample.uncertainty
                 )
             }
 
@@ -281,9 +285,8 @@ public final class AppleScriptSpotifyBridge: SpotifyBridgeProtocol, Sendable {
                 )
             }
 
-            let rawPosition = doubleValue(from: try client.getProperty(.playerPosition, targetPID: pid, timeout: timeout))
-            let capturedAt = Date()
-            let position = rawPosition.isFinite ? max(0, rawPosition) : 0
+            let sample = try samplePosition(pid: pid)
+            let position = sample.position
             let durationSeconds = Self.normalizeDuration(rawDuration, position: position)
 
             let track = Track(
@@ -302,10 +305,37 @@ public final class AppleScriptSpotifyBridge: SpotifyBridgeProtocol, Sendable {
                 status: status,
                 track: track,
                 position: position,
-                capturedAt: capturedAt,
-                isSpotifyRunning: true
+                capturedAt: sample.capturedAt,
+                isSpotifyRunning: true,
+                positionUncertainty: sample.uncertainty
             )
         }
+    }
+
+    /// Reads `player position` and timestamps it at the midpoint of the Apple Event round trip,
+    /// where the value was most likely sampled. Timestamping after the reply would make lyrics
+    /// lag by the whole reply latency. A slow reply (Spotify's main thread was busy) is sampled
+    /// once more and the tighter of the two readings is kept.
+    private func samplePosition(pid: pid_t) throws -> (position: TimeInterval, capturedAt: Date, uncertainty: TimeInterval) {
+        var best: (position: TimeInterval, capturedAt: Date, uncertainty: TimeInterval)?
+        for _ in 0..<2 {
+            let sentAt = clock()
+            let raw = doubleValue(from: try client.getProperty(.playerPosition, targetPID: pid, timeout: timeout))
+            let roundTrip = max(0, clock().timeIntervalSince(sentAt))
+            let sample = (
+                position: raw.isFinite ? max(0, raw) : 0,
+                capturedAt: sentAt.addingTimeInterval(roundTrip / 2),
+                uncertainty: roundTrip / 2
+            )
+            if best.map({ sample.uncertainty < $0.uncertainty }) ?? true {
+                best = sample
+            }
+            if roundTrip <= Self.slowPositionReadThreshold {
+                break
+            }
+        }
+        // The loop always runs at least once.
+        return best!
     }
 
     public func playPause() async throws {

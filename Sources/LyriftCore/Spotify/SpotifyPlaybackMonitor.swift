@@ -10,11 +10,18 @@ public enum PlaybackMonitorEvent: Equatable, Sendable {
 
 /// Hybrid Spotify playback monitor:
 /// 1. Reacts instantaneously to `com.spotify.client.PlaybackStateChanged` via `DistributedNotificationCenter`.
+///    The observer is registered with `.deliverImmediately`: AppKit suspends distributed notification
+///    delivery while an app is inactive, and a menu bar app is almost never active, so the default
+///    (coalescing) registration would only deliver a stale notification once the user opens the menu.
 /// 2. Tracks Spotify launch, termination, and foreground activation via `NSWorkspace`.
 /// 3. Periodically performs adaptive low-power drift / seek correction via `SpotifyBridgeProtocol`
 ///    using coalesced `ContinuousClock` sleeps.
 public final class SpotifyPlaybackMonitor: @unchecked Sendable {
     public static let playbackStateNotification = Notification.Name("com.spotify.client.PlaybackStateChanged")
+
+    /// Measured positions that differ from the interpolated estimate by at least this much (plus the
+    /// measurement's own round-trip uncertainty) are emitted as a fresh snapshot.
+    public static let driftResyncThreshold: TimeInterval = 0.12
 
     struct PollSchedule: Equatable, Sendable {
         let intervalNanoseconds: UInt64
@@ -47,8 +54,8 @@ public final class SpotifyPlaybackMonitor: @unchecked Sendable {
                 toleranceNanoseconds: 150_000_000      // 150ms coalescing tolerance
             ),
             playingBackground: PollSchedule(
-                intervalNanoseconds: 8_000_000_000,    // 8s low-power drift check while Spotify is in background
-                toleranceNanoseconds: 500_000_000      // 500ms coalescing tolerance
+                intervalNanoseconds: 3_000_000_000,    // 3s drift/seek check while Spotify is in background
+                toleranceNanoseconds: 300_000_000      // 300ms coalescing tolerance
             ),
             pausedOrStopped: PollSchedule(
                 intervalNanoseconds: 10_000_000_000,   // 10s when paused/stopped (DistributedNotification wakes on play)
@@ -143,7 +150,7 @@ public final class SpotifyPlaybackMonitor: @unchecked Sendable {
         launchConfirmDelayNanoseconds: UInt64 = 600_000_000,
         workspaceSpotifyMatcher: @escaping @Sendable (Notification) -> Bool = SpotifyPlaybackMonitor.isSpotifyWorkspaceNotification,
         initialIsSpotifyFrontmost: @escaping @Sendable () -> Bool = SpotifyPlaybackMonitor.defaultIsSpotifyFrontmost,
-        nowProvider: @escaping @Sendable () -> Date = Date.init
+        nowProvider: @escaping @Sendable () -> Date = PlaybackClock.now
     ) {
         self.bridge = bridge
         self.distributedCenter = distributedCenter
@@ -262,11 +269,7 @@ public final class SpotifyPlaybackMonitor: @unchecked Sendable {
             return state.sessionID
         }
 
-        let distObs = distributedCenter.addObserver(
-            forName: Self.playbackStateNotification,
-            object: nil,
-            queue: nil
-        ) { [weak self] notification in
+        let distObs = Self.addPlaybackStateObserver(to: distributedCenter) { [weak self] notification in
             self?.handleDistributedNotification(notification)
         }
 
@@ -739,7 +742,7 @@ public final class SpotifyPlaybackMonitor: @unchecked Sendable {
                 let drifted = LyricsSyncEngine.shouldResync(
                     estimatedPosition: estimatedNow,
                     measuredPosition: measured.position,
-                    threshold: 0.35
+                    threshold: Self.driftResyncThreshold + measured.positionUncertainty
                 )
 
                 if state.inFlightPollForceEmit || trackChanged || statusChanged || drifted {
@@ -919,6 +922,26 @@ public final class SpotifyPlaybackMonitor: @unchecked Sendable {
         return pollIntervals.pausedOrStopped
     }
 
+    /// Registers for Spotify's playback notification. A real `DistributedNotificationCenter` gets a
+    /// `.deliverImmediately` registration (see the type documentation); test centers use the block API.
+    private static func addPlaybackStateObserver(
+        to center: NotificationCenter,
+        handler: @escaping @Sendable (Notification) -> Void
+    ) -> NSObjectProtocol {
+        guard let distributed = center as? DistributedNotificationCenter else {
+            return center.addObserver(forName: playbackStateNotification, object: nil, queue: nil, using: handler)
+        }
+        let trampoline = NotificationTrampoline(handler: handler)
+        distributed.addObserver(
+            trampoline,
+            selector: #selector(NotificationTrampoline.receive(_:)),
+            name: playbackStateNotification,
+            object: nil,
+            suspensionBehavior: .deliverImmediately
+        )
+        return trampoline
+    }
+
     private static func defaultIsSpotifyFrontmost() -> Bool {
         NSWorkspace.shared.frontmostApplication?.bundleIdentifier == AppleScriptSpotifyBridge.spotifyBundleIdentifier
     }
@@ -928,5 +951,18 @@ public final class SpotifyPlaybackMonitor: @unchecked Sendable {
             return false
         }
         return app.bundleIdentifier == AppleScriptSpotifyBridge.spotifyBundleIdentifier
+    }
+}
+
+/// Selector target for `DistributedNotificationCenter`, whose suspension-behavior API has no block variant.
+private final class NotificationTrampoline: NSObject, Sendable {
+    private let handler: @Sendable (Notification) -> Void
+
+    init(handler: @escaping @Sendable (Notification) -> Void) {
+        self.handler = handler
+    }
+
+    @objc func receive(_ notification: Notification) {
+        handler(notification)
     }
 }
