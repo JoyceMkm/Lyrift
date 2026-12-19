@@ -108,6 +108,28 @@ public struct ReleaseInfo: Equatable, Sendable {
         dmgDownloadURL != nil && sha256DownloadURL != nil
     }
 
+    /// The release notes without Markdown syntax, for a short plain-text excerpt.
+    public var plainTextNotes: String {
+        notes.components(separatedBy: .newlines).compactMap { line -> String? in
+            var text = line.trimmingCharacters(in: .whitespaces)
+            var bullet = ""
+            if let heading = text.prefixMatch(of: /#{1,6}\s+/) {
+                text.removeSubrange(heading.range)
+            } else if let marker = text.prefixMatch(of: /[-*+]\s+/) {
+                text.removeSubrange(marker.range)
+                bullet = "• "
+            }
+            if let inline = try? AttributedString(
+                markdown: text,
+                options: .init(interpretedSyntax: .inlineOnlyPreservingWhitespace)
+            ) {
+                text = String(inline.characters)
+            }
+            return text.isEmpty ? nil : bullet + text
+        }
+        .joined(separator: "\n")
+    }
+
     public init(
         tagName: String,
         version: SemanticVersion,
@@ -195,8 +217,8 @@ public enum UpdateError: Error, Equatable, Sendable, LocalizedError {
             return L10n.Errors.invalidSignatureFormat
         case .invalidSignature:
             return L10n.Errors.invalidSignature
-        case .appTranslocated(let path):
-            return L10n.Errors.appTranslocated(path)
+        case .appTranslocated:
+            return L10n.Errors.appTranslocated
         case .notInstalledAsAppBundle:
             return L10n.Errors.notInstalledAsAppBundle
         case .bundleNotWritable(let path):

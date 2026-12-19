@@ -10,6 +10,9 @@ struct MenuBarView: View {
     @State var isPopoverVisible = false
     @State var isLyricsPickerExpanded = false
     @State var pickerQuery = ""
+    /// Counts picker openings, so a choice made in an earlier one does not close a later one.
+    @State var pickerSession = 0
+    @FocusState var isPickerFieldFocused: Bool
     @Environment(\.colorScheme) var colorScheme
     @Environment(\.accessibilityReduceMotion) var reduceMotion
 
@@ -227,7 +230,9 @@ struct MenuBarView: View {
                     ? L10n.MenuBar.tileLocked
                     : L10n.MenuBar.tileUnlocked,
                 tone: model.settings.isClickThroughLocked ? .subtleTint(.indigo) : .accent(.orange),
-                helpText: L10n.MenuBar.holdOptionToDrag
+                helpText: model.settings.isClickThroughLocked
+                    ? L10n.MenuBar.holdOptionToDrag
+                    : L10n.Overlay.lockClickThroughHelp
             ) {
                 withAnimation(reduceMotion ? LyriftMotion.micro : LyriftMotion.snappy) {
                     model.settings.isClickThroughLocked.toggle()

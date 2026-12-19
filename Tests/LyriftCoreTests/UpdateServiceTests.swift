@@ -287,6 +287,35 @@ final class UpdateServiceTests: XCTestCase {
         XCTAssertEqual(customAllowed.dmgDownloadURL?.host, "evil.example.com")
     }
 
+    func testPlainTextNotesDropMarkdownSyntax() throws {
+        let release = ReleaseInfo(
+            tagName: "v1.0.0",
+            version: SemanticVersion(major: 1, minor: 0, patch: 0),
+            title: "v1.0.0",
+            notes: """
+            ## What's Changed
+
+            * **Faster** lookup by @someone in [#12](https://example.com/12)\r
+              - `LRCLIB` first
+            #hashtag stays
+            """,
+            htmlURL: try XCTUnwrap(URL(string: "https://example.com")),
+            dmgDownloadURL: nil,
+            dmgFileName: nil,
+            sha256DownloadURL: nil,
+            publishedAt: nil
+        )
+        XCTAssertEqual(
+            release.plainTextNotes,
+            """
+            What's Changed
+            • Faster lookup by @someone in #12
+            • LRCLIB first
+            #hashtag stays
+            """
+        )
+    }
+
     // MARK: - UpdateService.checkForUpdates (Mock URLProtocol)
 
     func testCheckForUpdatesUpdateAvailableUpToDateAndErrors() async throws {

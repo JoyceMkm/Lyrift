@@ -220,7 +220,9 @@ struct FloatingLyricsView: View {
         }
 
         if case .failed = model.lyricsState {
-            return L10n.Overlay.lyricsFetchFailedHint
+            return model.isInteractiveMode
+                ? L10n.Overlay.lyricsFetchFailedHint
+                : L10n.Overlay.lyricsFetchFailedLockedHint
         }
 
         if case .notApplicable = model.lyricsState {
@@ -636,12 +638,12 @@ struct FloatingLyricsView: View {
                 .buttonStyle(.lyriftTactile(shape: .circle, tone: .lightOnDark, pressedScale: 0.94))
                 .help(
                     model.settings.isClickThroughLocked
-                        ? L10n.Overlay.releaseOptionToRelockHelp
+                        ? L10n.Overlay.unlockClickThroughHelp
                         : L10n.Overlay.lockClickThroughHelp
                 )
                 .accessibilityLabel(
                     model.settings.isClickThroughLocked
-                        ? L10n.Overlay.releaseOptionToRelockHelp
+                        ? L10n.Overlay.unlockClickThroughHelp
                         : L10n.Overlay.lockClickThroughHelp
                 )
             }

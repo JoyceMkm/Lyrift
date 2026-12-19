@@ -560,6 +560,63 @@ final class AppModelTests: XCTestCase {
         XCTAssertTrue(manuallyRecovered)
     }
 
+    func testOfflineFallbackStaysOnScreenAndIsReplacedOnReconnect() async {
+        let bridge = MockSpotifyBridge()
+        let networkMonitor = MockNetworkMonitor()
+        let track = Track(id: "spotify:track:net2", name: "Cached Song", artist: "Artist", duration: 180)
+        func document(_ provider: LyricsProviderID) -> LyricsDocument {
+            LyricsDocument(
+                trackID: track.id, trackName: track.name, artistName: track.artist, provider: provider,
+                kind: .synced, lines: [LyricLine(time: 1.0, text: "\(provider.rawValue) lyric")], sourceDuration: 180
+            )
+        }
+        let lrclibDoc = document(.lrclib)
+        let kugouDoc = document(.kugou)
+        let cache = makeLyricsCache()
+        await cache.saveLyrics(lrclibDoc, for: track)
+        await cache.saveOffset(-1.5, for: track)
+
+        let isOnline = OSAllocatedUnfairLock(initialState: false)
+        let retried = AsyncGate()
+        let releaseRetry = AsyncGate()
+        let kugou = StubLyricsProvider(id: .kugou) { _ in
+            guard isOnline.withLock({ $0 }) else { throw URLError(.notConnectedToInternet) }
+            retried.open()
+            await releaseRetry.wait()
+            return kugouDoc
+        }
+        let monitor = SpotifyPlaybackMonitor(bridge: bridge)
+        bridge.setSnapshot(PlaybackSnapshot(status: .playing, track: track, position: 5, isSpotifyRunning: true))
+        let model = AppModel(
+            monitor: monitor,
+            lyricsService: LyricsService(providers: [kugou], cache: cache),
+            networkMonitor: networkMonitor,
+            userDefaults: makeIsolatedDefaults(),
+            initialUpdateCheckDelayNanoseconds: 3_600_000_000_000
+        )
+        model.settings.autoCheckUpdates = false
+        model.settings.providerPreference = .kugouFirst
+        model.start()
+        defer { model.stop() }
+
+        let showsFallback = await waitUntil { model.lyricsState == .loaded(lrclibDoc, fromCache: true) }
+        XCTAssertTrue(showsFallback)
+        XCTAssertEqual(model.userOffset, -1.5)
+        let askedOffline = await waitUntil { kugou.callCount == 1 }
+        XCTAssertTrue(askedOffline)
+
+        networkMonitor.emit(satisfied: false)
+        try? await Task.sleep(nanoseconds: 30_000_000)
+        isOnline.withLock { $0 = true }
+        networkMonitor.emit(satisfied: true)
+        await retried.wait()
+        XCTAssertEqual(model.lyricsState, .loaded(lrclibDoc, fromCache: true), "The cached lyrics must not blink away")
+
+        releaseRetry.open()
+        let improved = await waitUntil { model.lyricsState == .loaded(kugouDoc, fromCache: false) }
+        XCTAssertTrue(improved)
+    }
+
     // MARK: - 4. userOffset Race Condition Safety
 
     func testInFlightFetchAndReloadNeverClobberUserOffsetAdjustments() async {
@@ -843,6 +900,16 @@ final class AppModelTests: XCTestCase {
             SettingsView.resolvedPreviewSecondaryLine(settings: dualSettings, currentFrame: frameNoTranslation),
             "Next line"
         )
+
+        // During an intro the primary line is the sample text, so the secondary line has to be too.
+        let introFrame = SyncedLyricsFrame(
+            currentIndex: nil, currentLine: nil, nextLine: LyricLine(time: 5, text: "First real line"),
+            lineProgress: 0, nextTransitionTime: 5
+        )
+        XCTAssertEqual(
+            SettingsView.resolvedPreviewSecondaryLine(settings: dualSettings, currentFrame: introFrame),
+            L10n.Settings.previewSampleSecondary
+        )
     }
 
     // MARK: - 6. Debounced Settings Save & Legacy Repository Migration
@@ -1113,11 +1180,12 @@ final class AppModelTests: XCTestCase {
                 L10n.Overlay.instrumentalTitle,
                 L10n.Overlay.dragToMoveHint,
                 L10n.Overlay.lyricsFetchFailedHint,
+                L10n.Overlay.lyricsFetchFailedLockedHint,
+                L10n.Overlay.unlockClickThroughHelp,
+                L10n.Settings.hideWhenPausedInactiveHint,
                 L10n.Overlay.podcastStatus,
                 L10n.Overlay.advertisementStatus,
                 L10n.MenuBar.permissionTitle,
-                L10n.MenuBar.showLyrics,
-                L10n.MenuBar.clickThrough,
                 L10n.MenuBar.sourceFailed,
                 L10n.MenuBar.sourcePodcast,
                 L10n.MenuBar.statusPlaying,
@@ -1136,7 +1204,6 @@ final class AppModelTests: XCTestCase {
                 L10n.Update.updateFailedTitle,
                 L10n.Update.openReleasePageButton,
                 L10n.Update.stageDownloading(50),
-                L10n.Settings.windowTitle,
                 L10n.Settings.tabAppearance,
                 L10n.Settings.tabOverlay,
                 L10n.Settings.tabGeneral,
@@ -1166,7 +1233,6 @@ final class AppModelTests: XCTestCase {
                 L10n.LyricsPicker.syncedBadge,
                 L10n.LyricsPicker.plainBadge,
                 L10n.LyricsPicker.instrumentalBadge,
-                L10n.LyricsPicker.currentBadge,
                 L10n.LyricsPicker.close,
                 L10n.LyricsPicker.applyError
             ]

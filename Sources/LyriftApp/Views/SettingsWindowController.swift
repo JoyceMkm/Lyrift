@@ -140,6 +140,20 @@ final class SettingsWindowController: NSObject, NSWindowDelegate, NSToolbarDeleg
         }
     }
 
+    func windowDidBecomeKey(_ notification: Notification) {
+        // The user may be coming back from approving the login item in System Settings.
+        model.refreshLaunchAtLoginStatus()
+    }
+
+    // An open Settings window keeps the overlay visible as a live preview; a minimized one must not.
+    func windowDidMiniaturize(_ notification: Notification) {
+        model.isSettingsWindowOpen = false
+    }
+
+    func windowDidDeminiaturize(_ notification: Notification) {
+        model.isSettingsWindowOpen = true
+    }
+
     func windowWillClose(_ notification: Notification) {
         let closingWindow = (notification.object as? NSWindow) ?? window
         if let closingWindow {
@@ -158,6 +172,10 @@ final class SettingsWindowController: NSObject, NSWindowDelegate, NSToolbarDeleg
 
         if closingWindow == nil || closingWindow === self.window {
             self.window = nil
+        }
+        if NSColorPanel.sharedColorPanelExists {
+            // Without the color wells it edits, the panel would linger on screen and do nothing.
+            NSColorPanel.shared.close()
         }
         model.isSettingsWindowOpen = false
     }

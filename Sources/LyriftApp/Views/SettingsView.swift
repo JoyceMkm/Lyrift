@@ -333,9 +333,8 @@ struct SettingsView: View {
                 settingsRow(icon: "circle.lefthalf.filled", color: .gray, title: L10n.Settings.opacity) {
                     HStack(spacing: 10) {
                         Slider(
-                            value: $model.settings.backdropOpacity,
-                            in: AppSettings.backdropOpacityRange,
-                            step: 0.05
+                            value: backdropOpacityBinding,
+                            in: AppSettings.backdropOpacityRange
                         )
                         .frame(width: 155)
                         .accessibilityLabel(L10n.Settings.opacity)
@@ -410,7 +409,8 @@ struct SettingsView: View {
                 settingsRow(
                     icon: "pause.circle.fill",
                     color: .orange,
-                    title: L10n.Settings.hideWhenPaused
+                    title: L10n.Settings.hideWhenPaused,
+                    subtitle: model.settings.isClickThroughLocked ? nil : L10n.Settings.hideWhenPausedInactiveHint
                 ) {
                     Toggle(L10n.Settings.hideWhenPaused, isOn: $model.settings.hideWhenPaused)
                         .labelsHidden()
@@ -477,16 +477,7 @@ struct SettingsView: View {
                     VStack(alignment: .leading, spacing: 2.5) {
                         Text(L10n.Settings.launchAtLogin)
 
-                        if let errorMessage = model.lastLaunchAtLoginError {
-                            Text(errorMessage)
-                                .font(.caption)
-                                .foregroundStyle(.red)
-                                .fixedSize(horizontal: false, vertical: true)
-                        } else if model.launchAtLoginStatus == .unavailable {
-                            Text(L10n.Settings.launchAtLoginUnbundledHint)
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                        } else if model.launchAtLoginStatus == .requiresApproval {
+                        if model.launchAtLoginStatus == .requiresApproval {
                             VStack(alignment: .leading, spacing: 3) {
                                 Text(L10n.Settings.launchAtLoginRequiresApproval)
                                     .font(.caption)
@@ -504,6 +495,15 @@ struct SettingsView: View {
                                 }
                                 .buttonStyle(.link)
                             }
+                        } else if let errorMessage = model.lastLaunchAtLoginError {
+                            Text(errorMessage)
+                                .font(.caption)
+                                .foregroundStyle(.red)
+                                .fixedSize(horizontal: false, vertical: true)
+                        } else if model.launchAtLoginStatus == .unavailable {
+                            Text(L10n.Settings.launchAtLoginUnbundledHint)
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
                         }
                     }
 
@@ -590,6 +590,7 @@ struct SettingsView: View {
                                 .font(.caption)
                                 .foregroundStyle(updateStatusColor)
                                 .lineLimit(2)
+                                .help(statusText)
                         }
                     }
 
@@ -613,10 +614,10 @@ struct SettingsView: View {
                 }
 
                 if case let .available(release) = model.updateState {
-                    let trimmedNotes = release.notes.trimmingCharacters(in: .whitespacesAndNewlines)
+                    let notes = release.plainTextNotes
                     VStack(alignment: .leading, spacing: 6) {
-                        if !trimmedNotes.isEmpty {
-                            Text(trimmedNotes)
+                        if !notes.isEmpty {
+                            Text(notes)
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
                                 .lineLimit(4)
@@ -659,6 +660,15 @@ struct SettingsView: View {
         }
     }
 
+    /// Whole percents without a slider `step`, which would draw a tick mark for each of them. A coarser
+    /// step could not return to the presets' values.
+    private var backdropOpacityBinding: Binding<Double> {
+        Binding(
+            get: { model.settings.backdropOpacity },
+            set: { model.settings.backdropOpacity = ($0 * 100).rounded() / 100 }
+        )
+    }
+
     private var appIconView: some View {
         let iconImage = NSApp?.applicationIconImage
             ?? NSImage(systemSymbolName: "music.note.list", accessibilityDescription: "Lyrift")
@@ -696,6 +706,9 @@ struct SettingsView: View {
             return L10n.Settings.previewSampleTranslation
         }
 
+        // The primary line shows the sample text then; pairing it with a real line would mix two songs.
+        guard hasLiveLyric else { return L10n.Settings.previewSampleSecondary }
+
         if settings.showTranslation,
            let translation = currentFrame.currentLine?.translation,
            !translation.isEmpty
@@ -705,10 +718,7 @@ struct SettingsView: View {
         if let next = currentFrame.nextLine?.text, !next.isEmpty {
             return next
         }
-        if hasLiveLyric {
-            return nil
-        }
-        return L10n.Settings.previewSampleSecondary
+        return nil
     }
 
     // MARK: - Update Helpers
@@ -807,6 +817,8 @@ struct SettingsView: View {
 
             trailing()
         }
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel(title)
     }
 
     private func shortcutRow(

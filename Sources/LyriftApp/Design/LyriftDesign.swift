@@ -1130,6 +1130,7 @@ public struct LyriftSegmentedPill<Selection: Hashable>: View {
                         .contentShape(Capsule(style: .continuous))
                 }
                 .buttonStyle(.plain)
+                .accessibilityAddTraits(isSelected ? .isSelected : [])
                 .onHover { hovering in
                     hoveredOption = hovering ? option : (hoveredOption == option ? nil : hoveredOption)
                 }

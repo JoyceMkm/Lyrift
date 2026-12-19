@@ -77,9 +77,7 @@ public enum L10n {
         public static var textEffectSoftShadow: String { text(en: "Soft Shadow", zhHans: "轻阴影") }
         public static var textEffectCrispOutline: String { text(en: "Outline", zhHans: "细描边") }
 
-        public static var providerAuto: String { Settings.providerAuto }
         public static var providerNetEaseFirst: String { text(en: "NetEase First", zhHans: "网易云优先") }
-        public static var providerKugouFirst: String { Settings.providerKugouFirst }
         public static var providerLRCLIBOnly: String { text(en: "LRCLIB Only", zhHans: "仅 LRCLIB") }
 
         public static var fontRounded: String { text(en: "Rounded", zhHans: "圆体") }
@@ -99,9 +97,6 @@ public enum L10n {
         public static var colorSkyBlue: String { text(en: "Sky Blue", zhHans: "天蓝") }
         public static var colorSoftPink: String { text(en: "Soft Pink", zhHans: "浅粉") }
 
-        public static var providerLRCLIBName: String { Providers.lrclib }
-        public static var providerNetEaseName: String { Providers.netease }
-        public static var providerKugouName: String { Providers.kugou }
     }
 
     // MARK: - Style Presets
@@ -294,10 +289,10 @@ public enum L10n {
             )
         }
 
-        public static func appTranslocated(_ path: String) -> String {
+        public static var appTranslocated: String {
             text(
-                en: "Lyrift is running from macOS App Translocation (\(path)). Move Lyrift.app to Applications before updating.",
-                zhHans: "应用正运行在 macOS 安全隔离路径中（\(path)），请先将 Lyrift.app 移至「应用程序」文件夹后再更新"
+                en: "Move Lyrift.app to Applications, then update. macOS is running it from a temporary location.",
+                zhHans: "请先将 Lyrift.app 移至「应用程序」文件夹再更新。macOS 当前在临时位置运行它"
             )
         }
 
@@ -356,9 +351,6 @@ public enum L10n {
     public enum Overlay {
         public static var waitingForSpotify: String { text(en: "Waiting for Spotify", zhHans: "等待 Spotify 播放") }
         public static var instrumentalTitle: String { text(en: "♪ Instrumental", zhHans: "♪ 纯音乐") }
-        public static var dragHint: String {
-            text(en: "Drag to reposition, double-click for Settings", zhHans: "拖动可调整位置，双击打开设置")
-        }
         public static var dragToMoveHint: String {
             text(en: "Drag to move · Double-click for Settings", zhHans: "拖动调整位置 · 双击打开设置")
         }
@@ -367,6 +359,10 @@ public enum L10n {
         public static var plainLyricsNotice: String { text(en: "No timed lyrics available", zhHans: "无时间轴歌词") }
         public static var lyricsFetchFailedHint: String {
             text(en: "Lyrics fetch failed — click Retry", zhHans: "歌词获取失败，可点击重试")
+        }
+        /// While click-through is on the overlay shows no buttons and ignores clicks.
+        public static var lyricsFetchFailedLockedHint: String {
+            text(en: "Lyrics fetch failed — retry from the menu bar", zhHans: "歌词获取失败，可在菜单栏重试")
         }
         public static var podcastStatus: String { text(en: "Podcast — lyrics unavailable", zhHans: "播客内容，无歌词") }
         public static var advertisementStatus: String { text(en: "Advertisement", zhHans: "广告播放中") }
@@ -383,9 +379,7 @@ public enum L10n {
         public static var resetOffsetHelp: String { text(en: "Reset timing offset", zhHans: "重置时间偏移") }
         public static var advanceLyricsHelp: String { text(en: "Advance lyrics by 0.1s (⇧ 0.5s)", zhHans: "歌词提前 0.1 秒（按住 ⇧ 为 0.5 秒）") }
         public static var openSettingsHelp: String { text(en: "Settings (⌘,)", zhHans: "设置 (⌘,)") }
-        public static var releaseOptionToRelockHelp: String {
-            text(en: "Release ⌥ to restore click-through", zhHans: "松开 ⌥ 恢复穿透")
-        }
+        public static var unlockClickThroughHelp: String { text(en: "Turn off click-through", zhHans: "关闭鼠标穿透") }
         public static var lockClickThroughHelp: String { text(en: "Lock click-through", zhHans: "锁定鼠标穿透") }
     }
 
@@ -414,8 +408,6 @@ public enum L10n {
         }
         public static var resetOffsetHelp: String { text(en: "Click to reset offset", zhHans: "点击归零") }
 
-        public static var showLyrics: String { text(en: "Show Lyrics", zhHans: "显示歌词") }
-        public static var clickThrough: String { text(en: "Click-Through", zhHans: "鼠标穿透") }
         public static var holdOptionToDrag: String { text(en: "Hover & hold ⌥ to interact", zhHans: "悬停按住 ⌥ 可拖动") }
         public static var fontSize: String { text(en: "Font Size", zhHans: "字号") }
         public static var resetFontSizeHelp: String { text(en: "Reset Font Size (⌘0)", zhHans: "重置字号 (⌘0)") }
@@ -471,7 +463,6 @@ public enum L10n {
         public static var updateAndRestartButton: String { text(en: "Update & Restart", zhHans: "更新并重启") }
         public static var openReleasePageButton: String { text(en: "Open Release Page", zhHans: "打开发布页") }
         public static var viewReleasePageButton: String { text(en: "Release Page", zhHans: "查看发布页") }
-        public static var checkForUpdatesButton: String { text(en: "Check for Updates", zhHans: "检查更新") }
         public static var updatingStatus: String { text(en: "Updating…", zhHans: "更新中…") }
         public static var checkingStatus: String { text(en: "Checking for updates…", zhHans: "正在检查…") }
         public static func upToDateStatus(_ version: String) -> String {
@@ -494,7 +485,6 @@ public enum L10n {
     // MARK: - Settings UI
 
     public enum Settings {
-        public static var windowTitle: String { text(en: "Lyrift Settings", zhHans: "Lyrift 设置") }
         public static var tabAppearance: String { text(en: "Appearance", zhHans: "外观") }
         public static var tabOverlay: String { text(en: "Overlay", zhHans: "悬浮窗") }
         public static var tabGeneral: String { text(en: "General", zhHans: "通用") }
@@ -514,9 +504,9 @@ public enum L10n {
         public static var secondaryLyric: String { text(en: "Secondary / Translation", zhHans: "副歌词 / 翻译") }
         public static var lines: String { text(en: "Layout", zhHans: "行数") }
         public static var backdrop: String { text(en: "Backdrop", zhHans: "背景") }
-        public static var textEffect: String { text(en: "Outline", zhHans: "轮廓") }
+        public static var textEffect: String { text(en: "Text Effect", zhHans: "文字效果") }
         public static var showTranslation: String { text(en: "Show Translation", zhHans: "显示翻译") }
-        public static var opacity: String { text(en: "Opacity", zhHans: "透明度") }
+        public static var opacity: String { text(en: "Opacity", zhHans: "不透明度") }
         public static var maxWidth: String { text(en: "Max Width", zhHans: "最大宽度") }
 
         public static var sectionWindow: String { text(en: "Window", zhHans: "窗口") }
@@ -526,6 +516,9 @@ public enum L10n {
         }
         public static var showOverFullscreen: String { text(en: "Show Over Fullscreen Apps", zhHans: "全屏时置顶") }
         public static var hideWhenPaused: String { text(en: "Hide When Paused", zhHans: "暂停时隐藏") }
+        public static var hideWhenPausedInactiveHint: String {
+            text(en: "Only applies while Click-Through is on", zhHans: "仅在开启鼠标穿透时生效")
+        }
         public static var windowPosition: String { text(en: "Window Position", zhHans: "窗口位置") }
         public static var center: String { text(en: "Center", zhHans: "居中") }
 
@@ -542,10 +535,6 @@ public enum L10n {
         }
         public static var clear: String { text(en: "Clear", zhHans: "清空") }
 
-        public static var sectionUpdates: String { text(en: "Updates", zhHans: "更新") }
-        public static func version(_ version: String) -> String {
-            text(en: "Version v\(version)", zhHans: "版本 v\(version)")
-        }
         public static var autoCheckUpdates: String {
             text(en: "Check Automatically (Launch & Daily)", zhHans: "自动检查更新（启动与每日）")
         }
@@ -570,7 +559,7 @@ public enum L10n {
             text(en: "And the land is dark", zhHans: "When the night has come")
         }
         public static var previewSampleTranslation: String {
-            text(en: "When the night has come", zhHans: "当夜幕悄然降临")
+            text(en: "当夜幕悄然降临", zhHans: "When the night has come")
         }
 
         public static var sectionSystem: String { text(en: "System", zhHans: "系统") }
@@ -596,8 +585,8 @@ public enum L10n {
         }
         public static var offsetsPreservedNote: String {
             text(
-                en: "Per-track timing offsets are preserved",
-                zhHans: "单曲时间偏移记录会保留"
+                en: "Clearing keeps per-track timing offsets and lyrics you chose manually",
+                zhHans: "清空后仍保留单曲时间偏移和手动选择的歌词"
             )
         }
         public static var sectionAboutUpdate: String { text(en: "Software Update", zhHans: "软件更新") }
@@ -616,7 +605,6 @@ public enum L10n {
         public static var syncedBadge: String { text(en: "Synced", zhHans: "同步") }
         public static var plainBadge: String { text(en: "Plain", zhHans: "纯文本") }
         public static var instrumentalBadge: String { text(en: "Instrumental", zhHans: "纯音乐") }
-        public static var currentBadge: String { text(en: "Current", zhHans: "当前") }
         public static var close: String { text(en: "Close", zhHans: "关闭") }
         public static var applyError: String { text(en: "Couldn't load the selected lyrics.", zhHans: "加载所选歌词失败。") }
     }

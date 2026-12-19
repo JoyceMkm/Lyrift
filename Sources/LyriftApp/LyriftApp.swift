@@ -50,7 +50,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// `LSUIElement` accessory app where no top application menu bar is shown.
     private func installLocalShortcutMonitor() {
         localKeyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
-            let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+            // Caps Lock and the keypad set flags of their own, which must not disable the shortcuts.
+            let flags = event.modifierFlags.intersection([.command, .shift, .option, .control])
             guard flags == .command || flags == [.command, .shift] else {
                 return event
             }

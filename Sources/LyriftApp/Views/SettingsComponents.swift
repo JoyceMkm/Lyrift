@@ -133,6 +133,8 @@ struct StylePresetCard: View {
         }
         .animation(reduceMotion ? LyriftMotion.micro : LyriftMotion.snappy, value: isSelected)
         .help(preset.subtitle)
+        .accessibilityLabel(preset.title)
+        .accessibilityAddTraits(isSelected ? .isSelected : [])
     }
 }
 

@@ -19,6 +19,8 @@ extension MenuBarView {
                     TextField(L10n.LyricsPicker.searchPlaceholder, text: $pickerQuery)
                         .textFieldStyle(.plain)
                         .font(.system(size: 11.5))
+                        .focused($isPickerFieldFocused)
+                        .onAppear { isPickerFieldFocused = true }
                         .onSubmit {
                             submitPickerSearch()
                         }
@@ -133,9 +135,10 @@ extension MenuBarView {
                                 isDisabled: isApplyingAny,
                                 isPopoverVisible: isPopoverVisible
                             ) {
+                                let session = pickerSession
                                 Task {
                                     let applied = await model.applyLyricsCandidate(candidate)
-                                    if applied {
+                                    if applied && pickerSession == session {
                                         closeLyricsPicker()
                                     }
                                 }
@@ -163,6 +166,7 @@ extension MenuBarView {
         guard !isLyricsPickerExpanded else { return }
         let defaultQuery = model.defaultCandidateSearchQuery()
         pickerQuery = defaultQuery
+        pickerSession += 1
         withAnimation(reduceMotion ? LyriftMotion.micro : LyriftMotion.snappy) {
             isLyricsPickerExpanded = true
         }

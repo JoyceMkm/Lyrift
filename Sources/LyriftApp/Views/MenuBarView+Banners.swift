@@ -87,6 +87,7 @@ extension MenuBarView {
                         .font(.system(size: 10.5))
                         .foregroundStyle(.secondary)
                         .lineLimit(3)
+                        .help(message)
                 }
             }
 
