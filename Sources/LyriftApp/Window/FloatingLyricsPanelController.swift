@@ -562,6 +562,9 @@ final class FloatingLyricsPanelController {
             resetOptionGate()
         }
 
+        isCursorDodgeEnabled = settings.fadeOnMouseHover
+        setLightAppearance(FloatingLyricsView.isLightGlassSurface(for: settings))
+
         applyAnchoredFrame(
             size: Self.constantPanelSize(for: settings),
             display: true
@@ -645,11 +648,14 @@ final class FloatingLyricsPanelController {
         let secondaryHeight: CGFloat = hasSecondary
             ? (secondaryFontSize * 1.45 + 5)
             : (secondaryFontSize * 1.15 + 4)
+        let romanizationHeight: CGFloat = settings.showRomanization
+            ? (max(11, fontSize * 0.46) * 1.35 + 4)
+            : 0
         let pillPadding: CGFloat = settings.backdropStyle == .frostedPill ? 24 : 20
         let outerPadding = FloatingLyricsView.panelTopPadding + FloatingLyricsView.panelBottomPadding
         let controlBarAllowance: CGFloat = isInteractive ? FloatingLyricsView.controlBarAllowance : 0
         let minHeight: CGFloat = isInteractive ? 136 : 94
-        let height = ceil(max(minHeight, primaryHeight + secondaryHeight + pillPadding + outerPadding + controlBarAllowance))
+        let height = ceil(max(minHeight, primaryHeight + secondaryHeight + romanizationHeight + pillPadding + outerPadding + controlBarAllowance))
         return NSSize(width: width, height: height)
     }
 
