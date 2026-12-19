@@ -2738,22 +2738,24 @@ final class AppModelTests: XCTestCase {
         XCTAssertEqual(model.lyricsState.document?.provider, .local)
         XCTAssertEqual(model.lyricsState.document?.isUserSelected, true)
         XCTAssertEqual(model.currentFrame.currentLine?.text, "Opening line")
-        XCTAssertEqual(model.hudToast?.text, L10n.Providers.local)
+        XCTAssertEqual(model.hudToast?.text, L10n.FullLyrics.importedToast)
         XCTAssertTrue(model.canExportCurrentLRC)
 
         let exportURL = makeTempDir().appendingPathComponent("exported.lrc")
         XCTAssertTrue(model.exportCurrentLRC(to: exportURL))
+        XCTAssertEqual(model.hudToast?.text, L10n.FullLyrics.exportedToast)
         let exportedText = try String(contentsOf: exportURL, encoding: .utf8)
         let reparsed = LRCParser.parse(exportedText)
         XCTAssertEqual(reparsed.lines.map(\.text), ["Opening line", "Chorus line", "Final verse"])
         XCTAssertEqual(reparsed.lines.first?.translation, "开场翻译")
 
-        // Importing empty file fails cleanly without overwriting current lyrics.
+        // Importing empty file fails cleanly without overwriting current lyrics and surfaces localized failure toast.
         let emptyURL = makeTempDir().appendingPathComponent("empty.lrc")
         try "   \n ".write(to: emptyURL, atomically: true, encoding: .utf8)
         let emptyImported = await model.importLocalLRC(from: emptyURL)
         XCTAssertFalse(emptyImported)
         XCTAssertEqual(model.lyricsState.document?.provider, .local)
+        XCTAssertEqual(model.hudToast?.text, L10n.FullLyrics.importFailed)
 
         // 2. Optimistic seek(to:) + clamping + bridge forwarding.
         model.seek(to: 42.0)
@@ -2916,6 +2918,9 @@ final class AppModelTests: XCTestCase {
                 L10n.MenuBar.importLRCButton,
                 L10n.MenuBar.exportLRCButton,
                 L10n.MenuBar.durationMismatchWarning(7),
+                L10n.MenuBar.playbackProgress,
+                L10n.MenuBar.moreActionsHelp,
+                L10n.MenuBar.translationUnavailable,
                 L10n.Settings.showRomanization,
                 L10n.Settings.karaokeHighlight,
                 L10n.Settings.fadeOnHover,
@@ -2930,23 +2935,33 @@ final class AppModelTests: XCTestCase {
                 L10n.Settings.hotkeyToggleOverlay,
                 L10n.Settings.hotkeyToggleLock,
                 L10n.Settings.hotkeyOffsetAdjust,
+                L10n.Settings.hotkeyOffsetReset,
                 L10n.Settings.hotkeyFullLyrics,
                 L10n.Settings.shortcutSettingsTabs,
+                L10n.Settings.shortcutQuitApp,
                 L10n.FullLyrics.windowTitle,
                 L10n.FullLyrics.syncToCurrent,
                 L10n.FullLyrics.clickToSeekHint,
                 L10n.FullLyrics.copyAll,
+                L10n.FullLyrics.copyLine,
                 L10n.FullLyrics.copiedToast,
+                L10n.FullLyrics.importedToast,
+                L10n.FullLyrics.exportedToast,
+                L10n.FullLyrics.importFailed,
+                L10n.FullLyrics.exportFailed,
                 L10n.FullLyrics.emptyTitle,
                 L10n.Onboarding.windowTitle,
                 L10n.Onboarding.subtitle,
                 L10n.Onboarding.stepPermissionTitle,
                 L10n.Onboarding.stepPermissionDesc,
+                L10n.Onboarding.permissionConnected,
+                L10n.Onboarding.permissionCheckButton,
                 L10n.Onboarding.stepHoverTitle,
                 L10n.Onboarding.stepHoverDesc,
                 L10n.Onboarding.stepHotkeyTitle,
                 L10n.Onboarding.stepHotkeyDesc,
                 L10n.Onboarding.getStartedButton,
+                L10n.Onboarding.openGuide,
                 PlaybackProgressMicroBar.accessibilityLabelText()
             ]
         }
@@ -2962,6 +2977,14 @@ final class AppModelTests: XCTestCase {
             XCTAssertTrue(containsCJK(zh), "Simplified Chinese Wave 1/2 string must contain CJK: '\(zh)'")
             XCTAssertNotEqual(en, zh)
         }
+
+        // Latin romanization preview sample differs between English and Simplified Chinese without CJK glyphs.
+        let enRomaji = L10n.withLanguage(.english) { L10n.Settings.previewSampleRomanization }
+        let zhRomaji = L10n.withLanguage(.simplifiedChinese) { L10n.Settings.previewSampleRomanization }
+        XCTAssertEqual(enRomaji, "yoru no kaze ga fuku")
+        XCTAssertEqual(zhRomaji, "Wan feng chui guo chuang tai")
+        XCTAssertFalse(containsCJK(enRomaji))
+        XCTAssertFalse(containsCJK(zhRomaji))
 
         // VoiceOver progress value formatting.
         XCTAssertEqual(

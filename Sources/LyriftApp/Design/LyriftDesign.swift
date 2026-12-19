@@ -1417,7 +1417,7 @@ public struct PlaybackProgressMicroBar: View {
     }
 
     public static func accessibilityLabelText() -> String {
-        L10n.text(en: "Playback progress", zhHans: "播放进度")
+        L10n.MenuBar.playbackProgress
     }
 
     public static func accessibilityValueText(position: TimeInterval, duration: TimeInterval) -> String {
@@ -1425,10 +1425,7 @@ public struct PlaybackProgressMicroBar: View {
         let elapsedText = formatTime(clamped)
         guard duration > 0 else { return elapsedText }
         let totalText = formatTime(duration)
-        return L10n.text(
-            en: "\(elapsedText) of \(totalText)",
-            zhHans: "\(elapsedText) / \(totalText)"
-        )
+        return L10n.MenuBar.playbackProgressValue(elapsedText, totalText)
     }
 
     public static func formatTime(_ seconds: TimeInterval) -> String {

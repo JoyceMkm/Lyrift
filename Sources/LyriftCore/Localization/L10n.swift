@@ -465,6 +465,14 @@ public enum L10n {
         public static var translationShort: String { text(en: "Translation", zhHans: "翻译") }
         public static var checkUpdatesHelp: String { text(en: "Check for Updates", zhHans: "检查更新") }
         public static var openSettingsHelp: String { text(en: "Settings (⌘,)", zhHans: "偏好设置 (⌘,)") }
+        public static var playbackProgress: String { text(en: "Playback progress", zhHans: "播放进度") }
+        public static func playbackProgressValue(_ elapsed: String, _ total: String) -> String {
+            text(en: "\(elapsed) of \(total)", zhHans: "\(elapsed) / \(total)")
+        }
+        public static var moreActionsHelp: String { text(en: "Lyrics Actions", zhHans: "更多歌词操作") }
+        public static var translationUnavailable: String {
+            text(en: "No translation in current lyrics", zhHans: "当前歌词无翻译")
+        }
     }
 
     // MARK: - Software Updates UI
@@ -589,6 +597,7 @@ public enum L10n {
         public static var hotkeyToggleOverlay: String { text(en: "Show / Hide Lyrics", zhHans: "显示 / 隐藏悬浮歌词") }
         public static var hotkeyToggleLock: String { text(en: "Lock / Unlock Click-Through", zhHans: "锁定 / 解锁鼠标穿透") }
         public static var hotkeyOffsetAdjust: String { text(en: "Nudge Timing Offset (±0.1s)", zhHans: "微调时间轴偏移 (±0.1s)") }
+        public static var hotkeyOffsetReset: String { text(en: "Reset Timing Offset", zhHans: "重置时间轴偏移") }
         public static var hotkeyFullLyrics: String { text(en: "Open Full Lyrics Reader", zhHans: "打开全文歌词窗口") }
         public static var shortcutSettingsTabs: String { text(en: "Switch Settings Tabs", zhHans: "切换设置标签页") }
         public static var shortcutPreferences: String { text(en: "Settings", zhHans: "偏好设置") }
@@ -601,6 +610,7 @@ public enum L10n {
         public static var shortcutCloseWindow: String {
             text(en: "Close Window", zhHans: "关闭窗口")
         }
+        public static var shortcutQuitApp: String { text(en: "Quit Lyrift", zhHans: "退出 Lyrift") }
         public static var shortcutHoldOption: String { text(en: "Hold ⌥", zhHans: "按住 ⌥") }
 
         public static var previewSamplePrimary: String {
@@ -611,6 +621,9 @@ public enum L10n {
         }
         public static var previewSampleTranslation: String {
             text(en: "当夜幕悄然降临", zhHans: "When the night has come")
+        }
+        public static var previewSampleRomanization: String {
+            text(en: "yoru no kaze ga fuku", zhHans: "Wan feng chui guo chuang tai")
         }
 
         public static var sectionSystem: String { text(en: "System", zhHans: "系统") }
@@ -667,7 +680,12 @@ public enum L10n {
         public static var syncToCurrent: String { text(en: "Follow Playback", zhHans: "跟随当前播放") }
         public static var clickToSeekHint: String { text(en: "Click any line to jump playback", zhHans: "点击任意歌词行可跳转播放进度") }
         public static var copyAll: String { text(en: "Copy All", zhHans: "复制全文") }
+        public static var copyLine: String { text(en: "Copy Line", zhHans: "复制该行") }
         public static var copiedToast: String { text(en: "Copied", zhHans: "已复制") }
+        public static var importedToast: String { text(en: "Imported .lrc", zhHans: "已导入 .lrc") }
+        public static var exportedToast: String { text(en: "Exported .lrc", zhHans: "已导出 .lrc") }
+        public static var importFailed: String { text(en: "Couldn't import .lrc file.", zhHans: "导入 .lrc 文件失败。") }
+        public static var exportFailed: String { text(en: "Couldn't export .lrc file.", zhHans: "导出 .lrc 文件失败。") }
         public static var emptyTitle: String { text(en: "No Lyrics Available", zhHans: "暂无可显示的歌词") }
     }
 
@@ -688,6 +706,8 @@ public enum L10n {
                 zhHans: "首次提示时允许「自动化」权限，以同步播放进度。"
             )
         }
+        public static var permissionConnected: String { text(en: "Connected", zhHans: "已连接") }
+        public static var permissionCheckButton: String { text(en: "Test Connection", zhHans: "检测连接") }
         public static var stepHoverTitle: String { text(en: "Hover + Hold ⌥ to Move & Tune", zhHans: "指向歌词并按住 ⌥ 即可拖动与调轴") }
         public static var stepHoverDesc: String {
             text(
@@ -703,5 +723,6 @@ public enum L10n {
             )
         }
         public static var getStartedButton: String { text(en: "Get Started", zhHans: "开始使用") }
+        public static var openGuide: String { text(en: "Welcome Guide", zhHans: "使用引导") }
     }
 }

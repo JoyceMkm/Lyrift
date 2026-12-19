@@ -972,10 +972,11 @@ public final class AppModel {
             lyricsState = .loaded(doc, fromCache: false)
             recomputeCurrentFrame(force: true)
             await refreshCacheCount()
-            showHUDToast(symbolName: "doc.text.fill", text: L10n.Providers.local)
+            showHUDToast(symbolName: "doc.text.fill", text: L10n.FullLyrics.importedToast)
             return true
         } catch {
             Self.logger.error("Failed to import local LRC from \(fileURL.path, privacy: .public): \(error.localizedDescription, privacy: .public)")
+            showHUDToast(symbolName: "exclamationmark.triangle.fill", text: L10n.FullLyrics.importFailed)
             return false
         }
     }
@@ -999,9 +1000,11 @@ public final class AppModel {
 
         do {
             try Data(lrcText.utf8).write(to: destinationURL, options: .atomic)
+            showHUDToast(symbolName: "square.and.arrow.up", text: L10n.FullLyrics.exportedToast)
             return true
         } catch {
             Self.logger.error("Failed to export LRC to \(destinationURL.path, privacy: .public): \(error.localizedDescription, privacy: .public)")
+            showHUDToast(symbolName: "exclamationmark.triangle.fill", text: L10n.FullLyrics.exportFailed)
             return false
         }
     }
