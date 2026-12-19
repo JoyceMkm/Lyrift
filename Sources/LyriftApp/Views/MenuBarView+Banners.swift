@@ -159,19 +159,41 @@ extension MenuBarView {
     }
 
     func bridgeErrorBanner(_ errorMessage: String) -> some View {
-        HStack(alignment: .top, spacing: 7) {
-            Image(systemName: "exclamationmark.circle.fill")
-                .font(.system(size: 12.5, weight: .semibold))
-                .foregroundStyle(.red)
-                .padding(.top, 1)
+        VStack(alignment: .leading, spacing: 7) {
+            HStack(alignment: .top, spacing: 7) {
+                Image(systemName: "exclamationmark.circle.fill")
+                    .font(.system(size: 12.5, weight: .semibold))
+                    .foregroundStyle(.red)
+                    .padding(.top, 1)
+                    .accessibilityHidden(true)
 
-            Text(errorMessage)
-                .font(.system(size: 10.5))
-                .foregroundStyle(.red)
-                .lineLimit(3)
+                Text(errorMessage)
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundStyle(.primary)
+                    .lineLimit(3)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .help(errorMessage)
+            }
+
+            HStack(spacing: 6) {
+                Button(L10n.MenuBar.retry) {
+                    model.retryAutomationPermission()
+                }
+                .controlSize(.small)
+                .buttonStyle(.bordered)
+
+                Spacer()
+
+                Button(L10n.MenuBar.dismiss) {
+                    model.dismissBridgeError()
+                }
+                .controlSize(.small)
+                .buttonStyle(.borderless)
+                .foregroundStyle(.secondary)
+            }
         }
         .padding(.horizontal, 10)
-        .padding(.vertical, 8.5)
+        .padding(.vertical, 9)
         .frame(maxWidth: .infinity, alignment: .leading)
         .lyriftCardSurface(cornerRadius: 10, tint: .red)
     }
