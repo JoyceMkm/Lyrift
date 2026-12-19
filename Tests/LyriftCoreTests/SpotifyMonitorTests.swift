@@ -455,11 +455,11 @@ final class SpotifyMonitorTests: XCTestCase {
         let gotInitial = await collector.waitUntil { events, _ in !events.isEmpty }
         XCTAssertTrue(gotInitial)
 
-        // Small drift (0.10s < 0.12s threshold) should NOT trigger a snapshot emission.
+        // Measurement noise (0.015s < 0.025s threshold) should NOT trigger a snapshot emission.
         let smallDrift = PlaybackSnapshot(
             status: .playing,
             track: track,
-            position: initial.interpolatedPosition(at: start.addingTimeInterval(0.1)) + 0.10,
+            position: initial.interpolatedPosition(at: start.addingTimeInterval(0.1)) + 0.015,
             capturedAt: start.addingTimeInterval(0.1),
             isSpotifyRunning: true
         )
@@ -469,6 +469,36 @@ final class SpotifyMonitorTests: XCTestCase {
         let polledAgain = await waitForCondition { bridge.fetchCount >= pollsBeforeSeek + 2 }
         XCTAssertTrue(polledAgain)
         XCTAssertEqual(collector.events.count, 1, "Small drift under the resync threshold should not emit a new snapshot")
+
+        // A ~40ms anchor error (Spotify still settling after a track start) MUST be corrected.
+        let settledAnchor = PlaybackSnapshot(
+            status: .playing,
+            track: track,
+            position: initial.interpolatedPosition(at: start.addingTimeInterval(0.2)) + 0.04,
+            capturedAt: start.addingTimeInterval(0.2),
+            isSpotifyRunning: true
+        )
+        bridge.setSnapshot(settledAnchor)
+        let gotSettled = await collector.waitUntil { events, _ in
+            events.contains(.snapshot(settledAnchor))
+        }
+        XCTAssertTrue(gotSettled, "A 40ms anchor error must be re-anchored by the next poll")
+
+        // The same drift measured with a slow, uncertain sample is not trusted enough to re-anchor.
+        let uncertain = PlaybackSnapshot(
+            status: .playing,
+            track: track,
+            position: settledAnchor.interpolatedPosition(at: start.addingTimeInterval(0.3)) + 0.04,
+            capturedAt: start.addingTimeInterval(0.3),
+            isSpotifyRunning: true,
+            positionUncertainty: 0.03
+        )
+        let eventsBeforeUncertain = collector.events.count
+        bridge.setSnapshot(uncertain)
+        let pollsBeforeUncertain = bridge.fetchCount
+        let polledUncertain = await waitForCondition { bridge.fetchCount >= pollsBeforeUncertain + 2 }
+        XCTAssertTrue(polledUncertain)
+        XCTAssertEqual(collector.events.count, eventsBeforeUncertain, "Drift within threshold + uncertainty must not emit")
 
         // Large seek (jump to 75.0s, well above the threshold) MUST trigger a resync snapshot.
         let seeked = PlaybackSnapshot(

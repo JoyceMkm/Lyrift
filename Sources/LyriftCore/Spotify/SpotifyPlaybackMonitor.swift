@@ -21,7 +21,14 @@ public final class SpotifyPlaybackMonitor: @unchecked Sendable {
 
     /// Measured positions that differ from the interpolated estimate by at least this much (plus the
     /// measurement's own round-trip uncertainty) are emitted as a fresh snapshot.
-    public static let driftResyncThreshold: TimeInterval = 0.12
+    ///
+    /// Kept small on purpose: right after a track change, seek or resume, Spotify reports a stalled
+    /// position for about half a second and then catches up, so an anchor taken in that window is
+    /// tens of milliseconds off. Measured on device, such an anchor left lyrics ~40ms late for a whole
+    /// song under the old 0.12s threshold. The display estimator absorbs small corrections invisibly
+    /// (forward: imperceptible jump; backward: slewed), and the uncertainty term keeps timestamp noise
+    /// from triggering emissions, so the next regular poll can safely fix such an anchor.
+    public static let driftResyncThreshold: TimeInterval = 0.025
     /// Upper bound on how much a slow measurement may widen the drift threshold, so a busy Spotify
     /// cannot hide real drift or a short seek behind its own reply latency.
     static let maximumUncertaintyAllowance: TimeInterval = 0.1
