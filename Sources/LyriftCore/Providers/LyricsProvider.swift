@@ -126,8 +126,42 @@ public enum LyricsURLSessionFactory {
 public enum LyricsMatcher {
     private static let posixLocale = Locale(identifier: "en_US_POSIX")
     private static let traditionalToSimplified = StringTransform("Traditional-Simplified")
+    private static let allowedNormalizedScalars = CharacterSet.alphanumerics.union(.whitespaces)
 
     public static func normalize(_ input: String) -> String {
+        guard !input.isEmpty else { return "" }
+
+        // Fast ASCII path: skips ICU Traditional-Simplified transform, POSIX folding, and CharacterSet lookups.
+        if input.utf8.allSatisfy({ $0 < 0x80 }) {
+            var bytes: [UInt8] = []
+            bytes.reserveCapacity(input.utf8.count)
+            var pendingSpace = false
+
+            for byte in input.utf8 {
+                // Strip ASCII apostrophe and backtick so "don't" -> "dont".
+                if byte == 0x27 || byte == 0x60 {
+                    continue
+                }
+                let lower: UInt8
+                if byte >= 0x41 && byte <= 0x5A {
+                    lower = byte &+ 32
+                } else {
+                    lower = byte
+                }
+                let isAlnum = (lower >= 0x61 && lower <= 0x7A) || (lower >= 0x30 && lower <= 0x39)
+                if isAlnum {
+                    if pendingSpace && !bytes.isEmpty {
+                        bytes.append(0x20)
+                    }
+                    pendingSpace = false
+                    bytes.append(lower)
+                } else {
+                    pendingSpace = true
+                }
+            }
+            return String(decoding: bytes, as: UTF8.self)
+        }
+
         // 1. Normalize Traditional Chinese to Simplified Chinese for cross-script CJK matching.
         let simplified = input.applyingTransform(traditionalToSimplified, reverse: false) ?? input
 
@@ -144,8 +178,7 @@ public enum LyricsMatcher {
             locale: posixLocale
         )
 
-        let allowed = CharacterSet.alphanumerics.union(.whitespaces)
-        let stripped = folded.unicodeScalars.map { allowed.contains($0) ? Character($0) : " " }
+        let stripped = folded.unicodeScalars.map { allowedNormalizedScalars.contains($0) ? Character($0) : " " }
         let collapsed = String(stripped)
             .split(whereSeparator: { $0.isWhitespace })
             .joined(separator: " ")
@@ -164,8 +197,10 @@ public enum LyricsMatcher {
     /// Computes a `[0, 1]` similarity score between two normalized strings, combining
     /// token Jaccard similarity with character bigram Dice similarity for CJK and spaceless strings.
     public static func textSimilarity(_ lhs: String, _ rhs: String) -> Double {
-        let a = normalize(lhs)
-        let b = normalize(rhs)
+        normalizedTextSimilarity(normalize(lhs), normalize(rhs))
+    }
+
+    private static func normalizedTextSimilarity(_ a: String, _ b: String) -> Double {
         if a.isEmpty || b.isEmpty { return 0 }
         if a == b { return 1.0 }
 
@@ -174,8 +209,8 @@ public enum LyricsMatcher {
             return 0.72 + 0.23 * ratio
         }
 
-        let tokensA = Set(a.split(separator: " ").map(String.init))
-        let tokensB = Set(b.split(separator: " ").map(String.init))
+        let tokensA = Set(a.split(separator: " "))
+        let tokensB = Set(b.split(separator: " "))
         let jaccard: Double
         if !tokensA.isEmpty && !tokensB.isEmpty {
             let intersection = tokensA.intersection(tokensB).count
@@ -205,28 +240,29 @@ public enum LyricsMatcher {
         candidateTitleAliases: [String] = [],
         candidateArtistAliases: [String] = []
     ) -> Double {
-        let trackTitles = deduplicatedNonEmpty([track.name, track.cleanedName, track.strippedSubtitleName])
-        let candidateTitles = deduplicatedNonEmpty([candidateTitle] + candidateTitleAliases)
+        let trackTitles = deduplicatedNonEmpty([track.name, track.cleanedName, track.strippedSubtitleName].map(normalize))
+        let candidateTitles = deduplicatedNonEmpty(([candidateTitle] + candidateTitleAliases).map(normalize))
 
         var titleScore: Double = 0
         for trackTitle in trackTitles {
             for candidate in candidateTitles {
-                titleScore = max(titleScore, textSimilarity(trackTitle, candidate))
+                titleScore = max(titleScore, normalizedTextSimilarity(trackTitle, candidate))
                 if titleScore >= 1.0 { break }
             }
             if titleScore >= 1.0 { break }
         }
 
-        let trackArtists = deduplicatedNonEmpty([track.artist, track.primaryArtist])
-        let candidateArtists = deduplicatedNonEmpty([candidateArtist] + candidateArtistAliases)
+        let trackArtistsRaw = deduplicatedNonEmpty([track.artist, track.primaryArtist])
+        let candidateArtistsRaw = deduplicatedNonEmpty([candidateArtist] + candidateArtistAliases)
+        let trackArtists = trackArtistsRaw.map { (raw: $0, normalized: normalize($0), isCJK: containsCJK($0)) }
+        let candidateArtists = candidateArtistsRaw.map { (raw: $0, normalized: normalize($0), isCJK: containsCJK($0)) }
 
         var artistScore: Double = 0
         for trackArtist in trackArtists {
-            let trackIsCJK = containsCJK(trackArtist)
             for candidate in candidateArtists {
-                artistScore = max(artistScore, textSimilarity(trackArtist, candidate))
-                if trackIsCJK != containsCJK(candidate) {
-                    artistScore = max(artistScore, romanizedArtistSimilarity(trackArtist, candidate))
+                artistScore = max(artistScore, normalizedTextSimilarity(trackArtist.normalized, candidate.normalized))
+                if trackArtist.isCJK != candidate.isCJK {
+                    artistScore = max(artistScore, romanizedArtistSimilarity(trackArtist.raw, candidate.raw))
                 }
                 if artistScore >= 1.0 { break }
             }
@@ -238,8 +274,8 @@ public enum LyricsMatcher {
 
         // Prevent false-positive same-title different-artist matches unless title and duration
         // match tightly (preserving cross-script aliases with 3-5s master silence differences).
-        let hasTrackArtist = trackArtists.contains { !normalize($0).isEmpty }
-        let hasCandidateArtist = candidateArtists.contains { !normalize($0).isEmpty }
+        let hasTrackArtist = trackArtists.contains { !$0.normalized.isEmpty }
+        let hasCandidateArtist = candidateArtists.contains { !$0.normalized.isEmpty }
         if hasTrackArtist && hasCandidateArtist && artistScore < 0.25 {
             let hasTightDurationMatch: Bool
             if let candidateDuration, candidateDuration > 0, track.duration > 0 {
@@ -302,20 +338,21 @@ public enum LyricsMatcher {
             return trackScore
         }
 
+        let normalizedQuery = normalize(query)
         let combined = [candidateTitle, candidateArtist]
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
             .filter { !$0.isEmpty }
             .joined(separator: " ")
 
         var querySim = max(
-            textSimilarity(query, candidateTitle),
-            textSimilarity(query, combined)
+            normalizedTextSimilarity(normalizedQuery, normalize(candidateTitle)),
+            normalizedTextSimilarity(normalizedQuery, normalize(combined))
         )
         for alias in candidateTitleAliases {
-            querySim = max(querySim, textSimilarity(query, alias))
+            querySim = max(querySim, normalizedTextSimilarity(normalizedQuery, normalize(alias)))
         }
         for alias in candidateArtistAliases {
-            querySim = max(querySim, textSimilarity(query, alias) * 0.85)
+            querySim = max(querySim, normalizedTextSimilarity(normalizedQuery, normalize(alias)) * 0.85)
         }
 
         var score = querySim * 0.40
@@ -504,27 +541,27 @@ public enum LyricsMatcher {
     private static func bigramDiceSimilarity(_ a: String, _ b: String) -> Double {
         if a.isEmpty || b.isEmpty { return 0 }
         if a == b { return 1.0 }
-        let charsA = Array(a)
-        let charsB = Array(b)
-        guard charsA.count >= 2, charsB.count >= 2 else { return 0 }
+        let scalarsA = Array(a.unicodeScalars)
+        let scalarsB = Array(b.unicodeScalars)
+        guard scalarsA.count >= 2, scalarsB.count >= 2 else { return 0 }
 
-        var countsA: [String: Int] = [:]
-        countsA.reserveCapacity(charsA.count - 1)
-        for i in 0..<(charsA.count - 1) {
-            let bigram = String([charsA[i], charsA[i + 1]])
+        var countsA: [UInt64: Int] = [:]
+        countsA.reserveCapacity(scalarsA.count - 1)
+        for i in 0..<(scalarsA.count - 1) {
+            let bigram = (UInt64(scalarsA[i].value) << 32) | UInt64(scalarsA[i + 1].value)
             countsA[bigram, default: 0] += 1
         }
 
         var intersection = 0
-        for i in 0..<(charsB.count - 1) {
-            let bigram = String([charsB[i], charsB[i + 1]])
+        for i in 0..<(scalarsB.count - 1) {
+            let bigram = (UInt64(scalarsB[i].value) << 32) | UInt64(scalarsB[i + 1].value)
             if let remaining = countsA[bigram], remaining > 0 {
                 intersection += 1
                 countsA[bigram] = remaining - 1
             }
         }
 
-        let totalBigrams = (charsA.count - 1) + (charsB.count - 1)
+        let totalBigrams = (scalarsA.count - 1) + (scalarsB.count - 1)
         return totalBigrams > 0 ? (2.0 * Double(intersection)) / Double(totalBigrams) : 0
     }
 }
@@ -586,12 +623,14 @@ public actor LyricsService {
 
     private let providers: [LyricsProviderID: any LyricsProvider]
     private let cache: LyricsCache
+    private let localLyricsDirectory: URL
     private let softDeadlineNanoseconds: UInt64
     private let hardDeadlineNanoseconds: UInt64
 
     public init(
         providers: [any LyricsProvider] = [LRCLIBProvider(), NetEaseProvider(), KugouProvider()],
         cache: LyricsCache = LyricsCache(),
+        localLyricsDirectory: URL? = nil,
         softDeadline: TimeInterval = LyricsService.defaultSoftDeadline,
         hardDeadline: TimeInterval = LyricsService.defaultHardDeadline
     ) {
@@ -601,6 +640,10 @@ public actor LyricsService {
         }
         self.providers = map
         self.cache = cache
+        self.localLyricsDirectory = localLyricsDirectory
+            ?? FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
+                .appendingPathComponent("Lyrift", isDirectory: true)
+                .appendingPathComponent("LocalLyrics", isDirectory: true)
         self.softDeadlineNanoseconds = UInt64(max(0, softDeadline) * 1_000_000_000)
         self.hardDeadlineNanoseconds = UInt64(max(softDeadline, hardDeadline) * 1_000_000_000)
     }
@@ -651,7 +694,7 @@ public actor LyricsService {
         let softDeadline = softDeadlineNanoseconds
         let hardDeadline = hardDeadlineNanoseconds
 
-        await withTaskGroup(of: ProviderEvent<Output>.self) { group in
+        await withTaskGroup(of: ProviderEvent<Output>?.self) { group in
             for (index, _, provider) in asked {
                 group.addTask {
                     do {
@@ -662,15 +705,26 @@ public actor LyricsService {
                 }
             }
             group.addTask {
-                try? await Task.sleep(nanoseconds: softDeadline)
+                do {
+                    try await Task.sleep(nanoseconds: softDeadline)
+                } catch {
+                    return nil
+                }
+                guard !Task.isCancelled else { return nil }
                 return .softDeadline
             }
             group.addTask {
-                try? await Task.sleep(nanoseconds: hardDeadline)
+                do {
+                    try await Task.sleep(nanoseconds: hardDeadline)
+                } catch {
+                    return nil
+                }
+                guard !Task.isCancelled else { return nil }
                 return .hardDeadline
             }
 
             for await event in group {
+                guard let event else { continue }
                 switch event {
                 case let .answer(index, .success(output)):
                     answers.pending.remove(index)
@@ -710,6 +764,11 @@ public actor LyricsService {
         // A manual choice always wins, including over a forced refresh (e.g. after clearing the cache).
         if let selected = await cache.loadUserSelection(for: track) {
             return LyricsFetchResult(status: .found(selected, fromCache: true))
+        }
+
+        // Check user's local `.lrc` directory before hitting cache or network.
+        if !forceRefresh, let localDoc = loadDiscoveredLocalLyrics(for: track) {
+            return LyricsFetchResult(status: .found(localDoc, fromCache: true))
         }
 
         if !forceRefresh, let cached = await cache.loadLyrics(for: track, preference: preference) {
@@ -916,6 +975,136 @@ public actor LyricsService {
     /// Forgets a manual lyrics choice so the next lookup matches automatically again.
     public func clearUserSelection(for track: Track) async {
         await cache.removeUserSelection(for: track)
+        let importedURL = localLyricsDirectory.appendingPathComponent("\(track.diskCacheKey).lrc", isDirectory: false)
+        if FileManager.default.fileExists(atPath: importedURL.path) {
+            try? FileManager.default.removeItem(at: importedURL)
+        }
+    }
+
+    /// Imports raw `.lrc` (or plain) lyrics for `track`, pinning them as a user-selected `.local` document
+    /// in both the selections store and `localLyricsDirectory/{diskCacheKey}.lrc`.
+    public func importLocalLRC(_ rawLRC: String, for track: Track) async throws -> LyricsDocument {
+        let cleaned = rawLRC.replacingOccurrences(of: "\u{FEFF}", with: "")
+        guard !cleaned.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            throw LyricsProviderError.invalidResponse(provider: .local)
+        }
+
+        let document = Self.buildLocalDocument(from: cleaned, for: track, isUserSelected: true)
+        await cache.saveUserSelection(document, for: track)
+
+        let fm = FileManager.default
+        try fm.createDirectory(at: localLyricsDirectory, withIntermediateDirectories: true)
+        let targetURL = localLyricsDirectory.appendingPathComponent("\(track.diskCacheKey).lrc", isDirectory: false)
+        try Data(cleaned.utf8).write(to: targetURL, options: .atomic)
+        return document
+    }
+
+    /// Exports `document` as clean standard `.lrc` text.
+    public nonisolated func exportLRC(_ document: LyricsDocument) -> String {
+        LRCParser.serialize(document)
+    }
+
+    private func loadDiscoveredLocalLyrics(for track: Track) -> LyricsDocument? {
+        let fm = FileManager.default
+        guard fm.fileExists(atPath: localLyricsDirectory.path) else { return nil }
+
+        let baseDirPath = localLyricsDirectory.standardizedFileURL.path
+        let basePrefix = baseDirPath.hasSuffix("/") ? baseDirPath : baseDirPath + "/"
+
+        var candidates: [String] = ["\(track.diskCacheKey).lrc"]
+        let artist = track.artist.trimmingCharacters(in: .whitespacesAndNewlines)
+        let primaryArtist = track.primaryArtist.trimmingCharacters(in: .whitespacesAndNewlines)
+        let name = track.name.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanedName = track.cleanedName.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        func appendCandidate(stem rawStem: String) {
+            let safe = Self.sanitizeLocalFilenameStem(rawStem)
+            guard !safe.isEmpty else { return }
+            let fileName = "\(safe).lrc"
+            if !candidates.contains(fileName) {
+                candidates.append(fileName)
+            }
+        }
+
+        if !artist.isEmpty && !name.isEmpty {
+            appendCandidate(stem: "\(artist) - \(name)")
+        }
+        if !primaryArtist.isEmpty && !cleanedName.isEmpty {
+            appendCandidate(stem: "\(primaryArtist) - \(cleanedName)")
+        }
+        if !name.isEmpty {
+            appendCandidate(stem: name)
+        }
+        if !cleanedName.isEmpty {
+            appendCandidate(stem: cleanedName)
+        }
+
+        for fileName in candidates {
+            let fileURL = localLyricsDirectory.appendingPathComponent(fileName, isDirectory: false)
+            guard fileURL.standardizedFileURL.path.hasPrefix(basePrefix) else { continue }
+            guard fm.fileExists(atPath: fileURL.path) else { continue }
+            guard let data = try? Data(contentsOf: fileURL) else { continue }
+            let rawText = LRCParser.decodeText(from: data).replacingOccurrences(of: "\u{FEFF}", with: "")
+            guard !rawText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { continue }
+            return Self.buildLocalDocument(from: rawText, for: track, isUserSelected: false)
+        }
+
+        return nil
+    }
+
+    private static func buildLocalDocument(
+        from rawText: String,
+        for track: Track,
+        isUserSelected: Bool
+    ) -> LyricsDocument {
+        if LRCParser.isPureInstrumentalPlaceholder(rawText) {
+            return LyricsDocument(
+                trackID: track.id,
+                trackName: track.name,
+                artistName: track.artist,
+                provider: .local,
+                kind: .instrumental,
+                lines: [],
+                isUserSelected: isUserSelected
+            )
+        }
+
+        let parsed = LRCParser.parse(rawText)
+        if !parsed.lines.isEmpty {
+            return LyricsDocument(
+                trackID: track.id,
+                trackName: track.name,
+                artistName: track.artist,
+                provider: .local,
+                kind: .synced,
+                lines: parsed.lines,
+                plainText: rawText,
+                lrcOffset: parsed.offset,
+                isUserSelected: isUserSelected
+            )
+        }
+
+        return LyricsDocument(
+            trackID: track.id,
+            trackName: track.name,
+            artistName: track.artist,
+            provider: .local,
+            kind: .plain,
+            lines: [],
+            plainText: rawText,
+            isUserSelected: isUserSelected
+        )
+    }
+
+    private static let illegalFilenameCharacters = CharacterSet(charactersIn: "/:\\*?\"<>|\u{0000}\r\n")
+
+    private static func sanitizeLocalFilenameStem(_ raw: String) -> String {
+        let replaced = raw.unicodeScalars.map { illegalFilenameCharacters.contains($0) ? "_" : Character($0) }
+        var stem = String(replaced).trimmingCharacters(in: .whitespacesAndNewlines)
+        while stem.hasPrefix(".") {
+            stem.removeFirst()
+        }
+        return stem.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
     public func loadUserOffset(for track: Track) async -> TimeInterval {

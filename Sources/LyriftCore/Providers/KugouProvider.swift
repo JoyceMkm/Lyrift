@@ -11,31 +11,8 @@ public final class KugouProvider: LyricsProvider {
     }
 
     public func fetchLyrics(for track: Track) async throws -> LyricsDocument? {
-        let titleVariants = Self.resolvedTitleVariants(for: track)
-        let artist = (track.primaryArtist.isEmpty ? track.artist : track.primaryArtist)
-            .trimmingCharacters(in: .whitespacesAndNewlines)
         let duration: TimeInterval? = track.duration > 0 ? track.duration : nil
-
-        var queries: [String] = []
-        var seenQueries: Set<String> = []
-        func appendQuery(_ raw: String) {
-            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !trimmed.isEmpty else { return }
-            let key = trimmed.lowercased()
-            if seenQueries.insert(key).inserted {
-                queries.append(trimmed)
-            }
-        }
-
-        if !artist.isEmpty {
-            for variant in titleVariants {
-                appendQuery("\(variant) \(artist)")
-            }
-        }
-        for variant in titleVariants {
-            appendQuery(variant)
-        }
-
+        let queries = Self.buildSearchQueries(for: track, maxCount: 4)
         guard !queries.isEmpty else { return nil }
 
         var ranked: [KugouLyricCandidate] = []
@@ -56,9 +33,11 @@ public final class KugouProvider: LyricsProvider {
         // Inspect up to top 3 qualifying candidates until synced lyrics are obtained.
         for candidate in ranked.prefix(3) {
             do {
-                guard let response = try await downloadLyric(id: candidate.id, accesskey: candidate.accesskey),
-                      let doc = Self.convertDownloadResponse(response, for: track)?
-                          .withSourceDuration(candidate.duration.flatMap { $0 > 0 ? Double($0) / 1000.0 : nil })
+                guard let doc = try await downloadBestLyric(
+                    id: candidate.id,
+                    accesskey: candidate.accesskey,
+                    for: track
+                )?.withSourceDuration(candidate.duration.flatMap { $0 > 0 ? Double($0) / 1000.0 : nil })
                 else {
                     continue
                 }
@@ -89,8 +68,8 @@ public final class KugouProvider: LyricsProvider {
         let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return [] }
 
-        let duration: TimeInterval? = track.duration > 0 ? track.duration : nil
-        let rawCandidates = try await searchLyricCandidates(keyword: trimmed, duration: duration)
+        // Omit track.duration during manual search so all edits/versions remain discoverable.
+        let rawCandidates = try await searchLyricCandidates(keyword: trimmed, duration: nil)
 
         var seenIDs: Set<String> = []
         var results: [LyricsSearchCandidate] = []
@@ -140,13 +119,50 @@ public final class KugouProvider: LyricsProvider {
         guard case let .kugou(lyricID, accesskey) = candidate.payload else {
             return nil
         }
-        guard let response = try await downloadLyric(id: lyricID, accesskey: accesskey) else {
-            return nil
-        }
-        return Self.convertDownloadResponse(response, for: track)?.withSourceDuration(candidate.duration)
+        return try await downloadBestLyric(id: lyricID, accesskey: accesskey, for: track)?
+            .withSourceDuration(candidate.duration)
     }
 
     // MARK: - Networking
+
+    /// Requests `fmt=krc` first (unlocking word timings, translations, and romanizations),
+    /// falling back seamlessly to `fmt=lrc` when KRC is unavailable or invalid.
+    private func downloadBestLyric(
+        id lyricID: String,
+        accesskey: String,
+        for track: Track
+    ) async throws -> LyricsDocument? {
+        var krcError: Error?
+        do {
+            if let krcResponse = try await downloadLyric(id: lyricID, accesskey: accesskey, format: "krc"),
+               let doc = Self.convertDownloadResponse(krcResponse, for: track)
+            {
+                return doc
+            }
+        } catch let error as LyricsProviderError {
+            if case .httpError = error {
+                throw error
+            }
+            krcError = error
+        } catch {
+            throw error
+        }
+
+        do {
+            if let lrcResponse = try await downloadLyric(id: lyricID, accesskey: accesskey, format: "lrc"),
+               let doc = Self.convertDownloadResponse(lrcResponse, for: track)
+            {
+                return doc
+            }
+        } catch {
+            throw error
+        }
+
+        if let krcError {
+            throw krcError
+        }
+        return nil
+    }
 
     private func searchLyricCandidates(keyword: String, duration: TimeInterval?) async throws -> [KugouLyricCandidate] {
         var components = URLComponents(string: "https://lyrics.kugou.com/search")!
@@ -182,17 +198,26 @@ public final class KugouProvider: LyricsProvider {
         } catch {
             throw LyricsProviderError.invalidResponse(provider: .kugou)
         }
+        try Self.validateAPIStatus(
+            status: decoded.status,
+            errcode: decoded.errcode,
+            message: decoded.errmsg ?? decoded.info
+        )
         return decoded.candidates ?? []
     }
 
-    private func downloadLyric(id lyricID: String, accesskey: String) async throws -> KugouDownloadResponse? {
+    private func downloadLyric(
+        id lyricID: String,
+        accesskey: String,
+        format: String = "lrc"
+    ) async throws -> KugouDownloadResponse? {
         var components = URLComponents(string: "https://lyrics.kugou.com/download")!
         components.queryItems = [
             URLQueryItem(name: "ver", value: "1"),
             URLQueryItem(name: "client", value: "pc"),
             URLQueryItem(name: "id", value: lyricID),
             URLQueryItem(name: "accesskey", value: accesskey),
-            URLQueryItem(name: "fmt", value: "lrc"),
+            URLQueryItem(name: "fmt", value: format),
             URLQueryItem(name: "charset", value: "utf8")
         ]
 
@@ -211,10 +236,26 @@ public final class KugouProvider: LyricsProvider {
             return nil
         }
 
+        let decoded: KugouDownloadResponse
         do {
-            return try JSONDecoder().decode(KugouDownloadResponse.self, from: data)
+            decoded = try JSONDecoder().decode(KugouDownloadResponse.self, from: data)
         } catch {
             throw LyricsProviderError.invalidResponse(provider: .kugou)
+        }
+        try Self.validateAPIStatus(
+            status: decoded.status,
+            errcode: decoded.errcode,
+            message: decoded.errmsg ?? decoded.info
+        )
+        return decoded
+    }
+
+    private static func validateAPIStatus(status: Int?, errcode: Int?, message: String?) throws {
+        if let errcode, errcode != 0, errcode != 200 {
+            throw LyricsProviderError.apiError(provider: .kugou, code: errcode, message: message)
+        }
+        if let status, status != 200 {
+            throw LyricsProviderError.apiError(provider: .kugou, code: status, message: message)
         }
     }
 
@@ -256,12 +297,47 @@ public final class KugouProvider: LyricsProvider {
     ) -> LyricsDocument? {
         guard let encodedContent = response.content?.trimmingCharacters(in: .whitespacesAndNewlines),
               !encodedContent.isEmpty,
-              let decodedData = Data(base64Encoded: encodedContent, options: .ignoreUnknownCharacters),
-              let rawLRC = String(data: decodedData, encoding: .utf8)
+              let decodedData = Data(base64Encoded: encodedContent, options: .ignoreUnknownCharacters)
         else {
             return nil
         }
 
+        // Decode Kugou KRC (XOR + zlib + word timings + [language] translations/romanizations) when present.
+        if KRCParser.hasKRCHeader(decodedData) {
+            guard let krcText = KRCParser.decodeKugouKRCText(base64OrRaw: decodedData) else {
+                return nil
+            }
+            if KRCParser.isPureInstrumentalKRC(krcText) {
+                return LyricsDocument(
+                    trackID: track.id,
+                    trackName: track.name,
+                    artistName: track.artist,
+                    provider: .kugou,
+                    kind: .instrumental,
+                    lines: []
+                )
+            }
+            guard let parsed = KRCParser.parseKugouKRCText(krcText) else {
+                return nil
+            }
+            return LyricsDocument(
+                trackID: track.id,
+                trackName: track.name,
+                artistName: track.artist,
+                provider: .kugou,
+                kind: .synced,
+                lines: parsed.lines,
+                plainText: parsed.lines.map(\.text).joined(separator: "\n"),
+                lrcOffset: parsed.offset
+            )
+        }
+
+        // If the response explicitly claims KRC format without a valid krc1 header, let caller fall back to LRC.
+        if response.fmt?.lowercased() == "krc" {
+            return nil
+        }
+
+        let rawLRC = LRCParser.decodeText(from: decodedData)
         let cleanedLRC = rawLRC.replacingOccurrences(of: "\u{FEFF}", with: "")
         guard !cleanedLRC.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
             return nil
@@ -307,6 +383,47 @@ public final class KugouProvider: LyricsProvider {
         )
     }
 
+    internal static func buildSearchQueries(for track: Track, maxCount: Int) -> [String] {
+        let titleVariants = resolvedTitleVariants(for: track)
+        guard let primary = titleVariants.first else { return [] }
+        let broadest = titleVariants.last ?? primary
+        let artist = (track.primaryArtist.isEmpty ? track.artist : track.primaryArtist)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+
+        var queries: [String] = []
+        var seen: Set<String> = []
+        func appendQuery(_ raw: String) {
+            guard queries.count < maxCount else { return }
+            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { return }
+            let key = trimmed.lowercased()
+            if seen.insert(key).inserted {
+                queries.append(trimmed)
+            }
+        }
+
+        if !artist.isEmpty {
+            appendQuery("\(primary) \(artist)")
+            if broadest != primary {
+                appendQuery("\(broadest) \(artist)")
+            }
+            appendQuery(broadest)
+            for variant in titleVariants where variant != broadest {
+                appendQuery(variant)
+            }
+        } else {
+            appendQuery(primary)
+            if broadest != primary {
+                appendQuery(broadest)
+            }
+            for variant in titleVariants {
+                appendQuery(variant)
+            }
+        }
+
+        return queries
+    }
+
     private static func resolvedTitleVariants(for track: Track) -> [String] {
         let variants = track.searchTitleVariants
         if !variants.isEmpty {
@@ -322,15 +439,21 @@ public final class KugouProvider: LyricsProvider {
 public struct KugouSearchResponse: Decodable, Sendable {
     public let status: Int?
     public let errcode: Int?
+    public let info: String?
+    public let errmsg: String?
     public let candidates: [KugouLyricCandidate]?
 
     public init(
         status: Int? = nil,
         errcode: Int? = nil,
+        info: String? = nil,
+        errmsg: String? = nil,
         candidates: [KugouLyricCandidate]? = nil
     ) {
         self.status = status
         self.errcode = errcode
+        self.info = info
+        self.errmsg = errmsg
         self.candidates = candidates
     }
 }
@@ -400,6 +523,8 @@ public struct KugouLyricCandidate: Decodable, Equatable, Sendable {
 public struct KugouDownloadResponse: Decodable, Sendable {
     public let status: Int?
     public let errcode: Int?
+    public let info: String?
+    public let errmsg: String?
     public let content: String?
     public let fmt: String?
     public let charset: String?
@@ -407,12 +532,16 @@ public struct KugouDownloadResponse: Decodable, Sendable {
     public init(
         status: Int? = nil,
         errcode: Int? = nil,
+        info: String? = nil,
+        errmsg: String? = nil,
         content: String? = nil,
         fmt: String? = nil,
         charset: String? = nil
     ) {
         self.status = status
         self.errcode = errcode
+        self.info = info
+        self.errmsg = errmsg
         self.content = content
         self.fmt = fmt
         self.charset = charset

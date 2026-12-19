@@ -181,42 +181,93 @@ public final class LRCLIBProvider: LyricsProvider {
     }
 
     private func fetchSearchCandidates(for track: Track) async throws -> [LRCLIBRecord] {
+        let queryPlan = Self.buildSearchQueryPlan(for: track)
+        guard !queryPlan.isEmpty else { return [] }
+
+        var plainFallback: [LRCLIBRecord] = []
+
+        for queryItems in queryPlan {
+            do {
+                let results = try await search(queryItems: queryItems)
+                if let best = Self.selectBestCandidate(results, for: track) {
+                    let hasSynced = !(best.syncedLyrics?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+                    let isInstrumental = best.instrumental == true
+                    if hasSynced || isInstrumental {
+                        return results
+                    }
+                    if plainFallback.isEmpty {
+                        plainFallback = results
+                    }
+                }
+            } catch {
+                if !plainFallback.isEmpty {
+                    return plainFallback
+                }
+                throw error
+            }
+        }
+
+        return plainFallback
+    }
+
+    private static func buildSearchQueryPlan(for track: Track) -> [[URLQueryItem]] {
         let variants = Self.resolvedTitleVariants(for: track)
+        guard let primary = variants.first else { return [] }
+        let broadest = variants.last ?? primary
+        let stripped = track.strippedSubtitleName.trimmingCharacters(in: .whitespacesAndNewlines)
         let artist = (track.primaryArtist.isEmpty ? track.artist : track.primaryArtist)
             .trimmingCharacters(in: .whitespacesAndNewlines)
 
-        // 1. Structured `track_name` + `artist_name` search across title variants.
+        var plan: [[URLQueryItem]] = []
+        var seen: Set<String> = []
+
+        func append(_ items: [URLQueryItem]) {
+            guard plan.count < 4 else { return }
+            let key = items.map { "\($0.name)=\(($0.value ?? "").lowercased())" }.joined(separator: "&")
+            if seen.insert(key).inserted {
+                plan.append(items)
+            }
+        }
+
         if !artist.isEmpty {
-            for variant in variants {
-                let structured = try await search(queryItems: [
-                    URLQueryItem(name: "track_name", value: variant),
+            // 1. Exact cleaned structured query.
+            append([
+                URLQueryItem(name: "track_name", value: primary),
+                URLQueryItem(name: "artist_name", value: artist)
+            ])
+            // 2. Stripped / simplified structured query (also catches synced upgrade if #1 only had plain).
+            if broadest != primary {
+                append([
+                    URLQueryItem(name: "track_name", value: broadest),
                     URLQueryItem(name: "artist_name", value: artist)
                 ])
-                if Self.selectBestCandidate(structured, for: track) != nil {
-                    return structured
-                }
+            } else if !stripped.isEmpty && stripped != primary {
+                append([
+                    URLQueryItem(name: "track_name", value: stripped),
+                    URLQueryItem(name: "artist_name", value: artist)
+                ])
             }
-
-            // 2. Broader keyword query `q = "variant artist"` across title variants.
+            // 3. Broad keyword query.
+            let keyword = "\(broadest) \(artist)".trimmingCharacters(in: .whitespacesAndNewlines)
+            if !keyword.isEmpty {
+                append([URLQueryItem(name: "q", value: keyword)])
+            }
+            // 4. Title-only fallback (protected by LyricsMatcher guardrails for cross-script artists).
+            append([URLQueryItem(name: "track_name", value: broadest)])
+            if primary != broadest {
+                append([URLQueryItem(name: "track_name", value: primary)])
+            }
+        } else {
+            append([URLQueryItem(name: "track_name", value: primary)])
+            if broadest != primary {
+                append([URLQueryItem(name: "track_name", value: broadest)])
+            }
             for variant in variants {
-                let query = "\(variant) \(artist)".trimmingCharacters(in: .whitespacesAndNewlines)
-                guard !query.isEmpty else { continue }
-                let keywordResults = try await search(queryItems: [URLQueryItem(name: "q", value: query)])
-                if Self.selectBestCandidate(keywordResults, for: track) != nil {
-                    return keywordResults
-                }
+                append([URLQueryItem(name: "track_name", value: variant)])
             }
         }
 
-        // 3. Title-only `track_name` fallback across title variants (protected by LyricsMatcher's guardrails).
-        for variant in variants {
-            let titleOnly = try await search(queryItems: [URLQueryItem(name: "track_name", value: variant)])
-            if Self.selectBestCandidate(titleOnly, for: track) != nil {
-                return titleOnly
-            }
-        }
-
-        return []
+        return plan
     }
 
     private static func resolvedTitleVariants(for track: Track) -> [String] {

@@ -281,6 +281,7 @@ private struct LyricsCandidateRow: View {
         case .lrclib: return .blue
         case .netease: return .red
         case .kugou: return .teal
+        case .local: return .green
         }
     }
 }

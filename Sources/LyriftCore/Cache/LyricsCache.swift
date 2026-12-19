@@ -46,7 +46,13 @@ public actor LyricsCache {
     public static let defaultMaxDiskEntries: Int = 500
 
     private static let maxNegativeEntries: Int = 256
+    private static let diskTouchThrottleInterval: TimeInterval = 3600 // 1 hour
     private static let logger = Logger(subsystem: "com.lyrift.app", category: "LyricsCache")
+
+    private struct ActivityStamp {
+        var lastLoadedDate: Date?
+        var sequence: UInt64
+    }
 
     private let lyricsDirectory: URL
     private let offsetsFileURL: URL
@@ -59,9 +65,12 @@ public actor LyricsCache {
 
     private var memoryLyrics: [String: CachedLyrics] = [:]
     private var memoryAccessOrder: [String] = []
+    private var recentActivity: [String: ActivityStamp] = [:]
+    private var activitySequenceCounter: UInt64 = 0
     private var negativeCache: [String: Date] = [:]
     private var offsets: [String: TimeInterval]?
     private var memorySelections: [String: LyricsDocument] = [:]
+    private var memorySelectionOrder: [String] = []
     private var knownMissingSelections: Set<String> = []
     private var cachedDiskEntryCount: Int?
 
@@ -125,7 +134,7 @@ public actor LyricsCache {
     }
 
     public static func isCacheCompatible(_ document: LyricsDocument, with preference: ProviderPreference) -> Bool {
-        if document.isUserSelected {
+        if document.isUserSelected || document.provider == .local {
             return true
         }
         switch preference {
@@ -175,7 +184,7 @@ public actor LyricsCache {
     /// Cached lyrics worth showing when asking the providers again yields nothing better.
     public func loadFallbackLyrics(for track: Track, preference: ProviderPreference) -> LyricsDocument? {
         guard let document = loadEntry(for: track)?.document,
-              preference.providerOrder.contains(document.provider)
+              document.isUserSelected || document.provider == .local || preference.providerOrder.contains(document.provider)
         else {
             return nil
         }
@@ -190,10 +199,12 @@ public actor LyricsCache {
             if isExpired(cached.document) {
                 removeFromMemory(key: diskKey)
                 removeDiskFiles(primaryKey: diskKey, legacyKey: legacyKey)
+                recentActivity.removeValue(forKey: diskKey)
+                recentActivity.removeValue(forKey: legacyKey)
                 return nil
             }
             touchMemoryKey(diskKey)
-            markRecentlyUsed(lyricsFileURL(forKey: diskKey))
+            recordLoadActivity(forKey: diskKey)
             return cached
         }
 
@@ -210,12 +221,20 @@ public actor LyricsCache {
             return nil
         }
 
+        let data: Data
+        do {
+            data = try Data(contentsOf: targetURL)
+        } catch {
+            Self.logger.error("Failed to read cached lyrics at \(targetURL.lastPathComponent, privacy: .public): \(error.localizedDescription, privacy: .public)")
+            return nil
+        }
+
         let decoded: CachedLyrics
         do {
-            let data = try Data(contentsOf: targetURL)
             decoded = try decoder.decode(CachedLyrics.self, from: data)
         } catch {
-            Self.logger.error("Failed to read/decode cached lyrics at \(targetURL.lastPathComponent, privacy: .public): \(error.localizedDescription, privacy: .public)")
+            Self.logger.error("Discarding corrupt cached lyrics at \(targetURL.lastPathComponent, privacy: .public): \(error.localizedDescription, privacy: .public)")
+            removeFile(at: targetURL)
             return nil
         }
 
@@ -225,14 +244,25 @@ public actor LyricsCache {
         }
 
         storeInMemory(decoded, forKey: diskKey)
-        markRecentlyUsed(targetURL)
+        let fileStem = targetURL.deletingPathExtension().lastPathComponent
+        recordLoadActivity(forKey: fileStem)
+        if fileStem != diskKey {
+            recordLoadActivity(forKey: diskKey)
+        }
+        markRecentlyUsedIfStale(targetURL)
         return decoded
     }
 
     /// Disk eviction removes the files with the oldest modification date first.
-    private func markRecentlyUsed(_ url: URL) {
+    /// Throttled to avoid redundant `utimes` syscalls when a file's mtime is already fresh.
+    private func markRecentlyUsedIfStale(_ url: URL) {
+        let now = clock()
+        let existing = try? url.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate
+        if let existing, now.timeIntervalSince(existing) <= Self.diskTouchThrottleInterval {
+            return
+        }
         do {
-            try FileManager.default.setAttributes([.modificationDate: Date()], ofItemAtPath: url.path)
+            try FileManager.default.setAttributes([.modificationDate: now], ofItemAtPath: url.path)
         } catch {
             // Only the eviction order suffers, e.g. when the system purged the caches folder.
             Self.logger.debug("Failed to mark \(url.lastPathComponent, privacy: .public) as used: \(error.localizedDescription, privacy: .public)")
@@ -259,6 +289,7 @@ public actor LyricsCache {
         let legacyKey = track.cacheKey
         clearNegativeCache(forDiskKey: diskKey)
         storeInMemory(entry, forKey: diskKey)
+        recordSaveActivity(forKey: diskKey)
 
         _ = ensureDiskEntryCount()
 
@@ -318,6 +349,7 @@ public actor LyricsCache {
     public func clearLyricsCache() {
         memoryLyrics.removeAll()
         memoryAccessOrder.removeAll()
+        recentActivity.removeAll()
         negativeCache.removeAll()
 
         let fm = FileManager.default
@@ -341,6 +373,10 @@ public actor LyricsCache {
 
     public var inMemoryEntryCount: Int {
         memoryLyrics.count
+    }
+
+    public var inMemorySelectionCount: Int {
+        memorySelections.count
     }
 
     public func cachedTrackCount() -> Int {
@@ -391,6 +427,7 @@ public actor LyricsCache {
     public func loadUserSelection(for track: Track) -> LyricsDocument? {
         let key = track.diskCacheKey
         if let selected = memorySelections[key] {
+            touchSelectionKey(key)
             return selected
         }
         if knownMissingSelections.contains(key) {
@@ -403,7 +440,7 @@ public actor LyricsCache {
         }
         do {
             let selected = try decoder.decode(LyricsDocument.self, from: Data(contentsOf: url))
-            memorySelections[key] = selected
+            storeSelectionInMemory(selected, forKey: key)
             return selected
         } catch {
             Self.logger.error("Discarding unreadable lyrics selection \(url.lastPathComponent, privacy: .public): \(error.localizedDescription, privacy: .public)")
@@ -416,7 +453,7 @@ public actor LyricsCache {
     public func saveUserSelection(_ document: LyricsDocument, for track: Track) {
         let key = track.diskCacheKey
         let selected = document.isUserSelected ? document : document.markingUserSelected(true)
-        memorySelections[key] = selected
+        storeSelectionInMemory(selected, forKey: key)
         knownMissingSelections.remove(key)
         clearNegativeCache(forDiskKey: key)
 
@@ -430,7 +467,7 @@ public actor LyricsCache {
 
     public func removeUserSelection(for track: Track) {
         let key = track.diskCacheKey
-        memorySelections.removeValue(forKey: key)
+        removeSelectionFromMemory(key: key)
         rememberMissingSelection(key)
         let url = selectionFileURL(forKey: key)
         if FileManager.default.fileExists(atPath: url.path) {
@@ -502,6 +539,54 @@ public actor LyricsCache {
         memoryAccessOrder.append(key)
     }
 
+    private func storeSelectionInMemory(_ document: LyricsDocument, forKey key: String) {
+        memorySelections[key] = document
+        touchSelectionKey(key)
+        while memorySelectionOrder.count > maxMemoryEntries {
+            let evicted = memorySelectionOrder.removeFirst()
+            memorySelections.removeValue(forKey: evicted)
+        }
+    }
+
+    private func removeSelectionFromMemory(key: String) {
+        memorySelections.removeValue(forKey: key)
+        if let idx = memorySelectionOrder.firstIndex(of: key) {
+            memorySelectionOrder.remove(at: idx)
+        }
+    }
+
+    private func touchSelectionKey(_ key: String) {
+        if let idx = memorySelectionOrder.firstIndex(of: key) {
+            memorySelectionOrder.remove(at: idx)
+        }
+        memorySelectionOrder.append(key)
+    }
+
+    private func nextActivitySequence() -> UInt64 {
+        activitySequenceCounter &+= 1
+        return activitySequenceCounter
+    }
+
+    private func recordSaveActivity(forKey key: String) {
+        pruneActivityIfNeeded()
+        recentActivity[key] = ActivityStamp(lastLoadedDate: nil, sequence: nextActivitySequence())
+    }
+
+    private func recordLoadActivity(forKey key: String) {
+        pruneActivityIfNeeded()
+        recentActivity[key] = ActivityStamp(lastLoadedDate: clock(), sequence: nextActivitySequence())
+    }
+
+    private func pruneActivityIfNeeded() {
+        let cap = max(maxDiskEntries * 2, 1024)
+        guard recentActivity.count >= cap else { return }
+        let sortedKeys = recentActivity.sorted { $0.value.sequence < $1.value.sequence }
+        let dropCount = recentActivity.count - (cap / 2)
+        for item in sortedKeys.prefix(dropCount) {
+            recentActivity.removeValue(forKey: item.key)
+        }
+    }
+
     private func ensureDiskEntryCount() -> Int {
         if let cachedDiskEntryCount {
             return cachedDiskEntryCount
@@ -561,22 +646,33 @@ public actor LyricsCache {
         cachedDiskEntryCount = jsonFiles.count
         guard jsonFiles.count > maxDiskEntries else { return }
 
-        let dated: [(url: URL, modified: Date)] = jsonFiles.map { url in
-            let modified = (try? url.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
-            return (url, modified)
+        let dated: [(url: URL, effectiveDate: Date, sequence: UInt64)] = jsonFiles.map { url in
+            let key = url.deletingPathExtension().lastPathComponent
+            let diskModified = (try? url.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
+            let activity = recentActivity[key]
+            let effectiveDate = activity?.lastLoadedDate.map { max(diskModified, $0) } ?? diskModified
+            return (url, effectiveDate, activity?.sequence ?? 0)
         }
         let sorted = dated.sorted { lhs, rhs in
-            if lhs.modified != rhs.modified {
-                return lhs.modified < rhs.modified
+            if abs(lhs.effectiveDate.timeIntervalSince(rhs.effectiveDate)) > 1.0 {
+                return lhs.effectiveDate < rhs.effectiveDate
+            }
+            if lhs.sequence != rhs.sequence {
+                return lhs.sequence < rhs.sequence
+            }
+            if lhs.effectiveDate != rhs.effectiveDate {
+                return lhs.effectiveDate < rhs.effectiveDate
             }
             return lhs.url.lastPathComponent < rhs.url.lastPathComponent
         }
 
-        let excessCount = sorted.count - maxDiskEntries
+        let lowWaterMark = max(1, Int((Double(maxDiskEntries) * 0.9).rounded(.down)))
+        let excessCount = sorted.count - lowWaterMark
         for item in sorted.prefix(excessCount) {
             let key = item.url.deletingPathExtension().lastPathComponent
             removeFile(at: item.url)
             removeFromMemory(key: key)
+            recentActivity.removeValue(forKey: key)
         }
     }
 
