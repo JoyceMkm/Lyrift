@@ -1,5 +1,20 @@
 import SwiftUI
 
+// MARK: - Popover Visibility Environment
+
+private struct MenuBarPopoverVisibilityKey: EnvironmentKey {
+    static let defaultValue = true
+}
+
+extension EnvironmentValues {
+    /// Propagates `MenuBarView.isPopoverVisible` down to hover-tracking button styles so
+    /// `MenuBarExtra` `orderOut` never leaves stale hover highlights stuck on reopen.
+    var isMenuBarPopoverVisible: Bool {
+        get { self[MenuBarPopoverVisibilityKey.self] }
+        set { self[MenuBarPopoverVisibilityKey.self] = newValue }
+    }
+}
+
 // MARK: - Control Center Quick Tile
 
 enum ControlCenterTileTone: Equatable {
@@ -145,6 +160,7 @@ private struct ControlCenterTileButtonStyle: ButtonStyle {
         @State private var isHovered = false
         @Environment(\.colorScheme) private var colorScheme
         @Environment(\.accessibilityReduceMotion) private var reduceMotion
+        @Environment(\.isMenuBarPopoverVisible) private var isPopoverVisible
 
         private let shape = RoundedRectangle(cornerRadius: 11, style: .continuous)
 
@@ -156,7 +172,17 @@ private struct ControlCenterTileButtonStyle: ButtonStyle {
                 .scaleEffect((configuration.isPressed && !reduceMotion) ? 0.965 : 1.0)
                 .animation(reduceMotion ? LyriftMotion.micro : LyriftMotion.snappy, value: configuration.isPressed)
                 .animation(LyriftMotion.micro, value: isHovered)
-                .onHover { isHovered = $0 }
+                .onHover { isHovered = isPopoverVisible && $0 }
+                .onChange(of: isPopoverVisible) { _, visible in
+                    if !visible && isHovered {
+                        isHovered = false
+                    }
+                }
+                .onDisappear {
+                    if isHovered {
+                        isHovered = false
+                    }
+                }
         }
 
         private var backgroundColor: Color {
@@ -223,6 +249,7 @@ struct MenuBarPillButtonStyle: ButtonStyle {
         @Environment(\.colorScheme) private var colorScheme
         @Environment(\.accessibilityReduceMotion) private var reduceMotion
         @Environment(\.isEnabled) private var isEnabled
+        @Environment(\.isMenuBarPopoverVisible) private var isPopoverVisible
 
         private let shape = Capsule(style: .continuous)
 
@@ -241,7 +268,22 @@ struct MenuBarPillButtonStyle: ButtonStyle {
                 .scaleEffect((isPressed && !reduceMotion) ? pressedScale : 1.0)
                 .animation(reduceMotion ? LyriftMotion.micro : LyriftMotion.snappy, value: configuration.isPressed)
                 .animation(LyriftMotion.micro, value: isHovered)
-                .onHover { isHovered = $0 }
+                .onHover { isHovered = isPopoverVisible && isEnabled && $0 }
+                .onChange(of: isPopoverVisible) { _, visible in
+                    if !visible && isHovered {
+                        isHovered = false
+                    }
+                }
+                .onChange(of: isEnabled) { _, enabled in
+                    if !enabled && isHovered {
+                        isHovered = false
+                    }
+                }
+                .onDisappear {
+                    if isHovered {
+                        isHovered = false
+                    }
+                }
         }
 
         private var fillColor: Color {

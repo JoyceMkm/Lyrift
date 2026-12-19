@@ -10,6 +10,8 @@ struct MenuBarView: View {
     @State var isPopoverVisible = false
     @State var isLyricsPickerExpanded = false
     @State var pickerQuery = ""
+    @State var lastSubmittedPickerQuery = ""
+    @State var highlightedCandidateIndex: Int?
     /// Counts picker openings, so a choice made in an earlier one does not close a later one.
     @State var pickerSession = 0
     @FocusState var isPickerFieldFocused: Bool
@@ -72,6 +74,7 @@ struct MenuBarView: View {
         }
         .padding(14)
         .frame(width: 316)
+        .environment(\.isMenuBarPopoverVisible, isPopoverVisible)
         .background {
             LyriftWindowVisibilityObserver { visible in
                 if isPopoverVisible != visible {
@@ -83,12 +86,23 @@ struct MenuBarView: View {
             .accessibilityHidden(true)
         }
         .animation(reduceMotion ? LyriftMotion.micro : LyriftMotion.snappy, value: layoutAnimationKey)
+        .onChange(of: isPopoverVisible) { _, visible in
+            if !visible {
+                resetPickerStateOnPopoverHide()
+            }
+        }
         .onChange(of: model.snapshot.track?.cacheKey) { _, _ in
             if isLyricsPickerExpanded {
                 isLyricsPickerExpanded = false
             }
+            if highlightedCandidateIndex != nil {
+                highlightedCandidateIndex = nil
+            }
             if !pickerQuery.isEmpty {
                 pickerQuery = ""
+            }
+            if !lastSubmittedPickerQuery.isEmpty {
+                lastSubmittedPickerQuery = ""
             }
         }
     }
@@ -199,6 +213,7 @@ struct MenuBarView: View {
                 .frame(width: 24, height: 24)
         }
         .buttonStyle(.lyriftTactile(shape: .circle, tone: .adaptive, pressedScale: 0.92))
+        .keyboardShortcut(",", modifiers: .command)
         .help(L10n.MenuBar.openSettingsHelp)
         .accessibilityLabel(L10n.MenuBar.openSettingsHelp)
     }
@@ -246,28 +261,53 @@ struct MenuBarView: View {
     private var tuningCard: some View {
         VStack(alignment: .leading, spacing: 8) {
             if showTimingOffsetRow {
-                HStack(spacing: 8) {
-                    LyriftIconBadge(systemImage: "clock.arrow.2.circlepath", color: .indigo)
+                let canAdjustOffset = model.canAdjustTimingOffsetInUI
 
-                    Text(L10n.MenuBar.syncOffset)
-                        .font(.system(size: 12, weight: .medium))
-                        .lineLimit(1)
+                VStack(alignment: .leading, spacing: 5) {
+                    HStack(spacing: 8) {
+                        LyriftIconBadge(systemImage: "clock.arrow.2.circlepath", color: .indigo)
+                            .opacity(canAdjustOffset ? 1.0 : 0.55)
 
-                    Spacer(minLength: 6)
+                        Text(L10n.MenuBar.syncOffset)
+                            .font(.system(size: 12, weight: .medium))
+                            .foregroundStyle(canAdjustOffset ? Color.primary : Color.secondary)
+                            .lineLimit(1)
 
-                    LyriftStepperPill(
-                        valueText: LyricsFormatting.formattedOffset(model.userOffset),
-                        tone: .adaptive,
-                        minValueWidth: 44,
-                        decrementHelp: L10n.Overlay.delayLyricsHelp,
-                        resetHelp: L10n.MenuBar.resetOffsetHelp,
-                        incrementHelp: L10n.Overlay.advanceLyricsHelp,
-                        isDecrementDisabled: model.userOffset <= -15,
-                        isIncrementDisabled: model.userOffset >= 15,
-                        onDecrement: { model.adjustOffset(by: -AppModel.offsetStep(for: NSEvent.modifierFlags)) },
-                        onReset: { model.resetOffset() },
-                        onIncrement: { model.adjustOffset(by: AppModel.offsetStep(for: NSEvent.modifierFlags)) }
-                    )
+                        Spacer(minLength: 6)
+
+                        LyriftStepperPill(
+                            valueText: LyricsFormatting.formattedOffset(model.userOffset),
+                            tone: .adaptive,
+                            minValueWidth: 44,
+                            decrementHelp: L10n.Overlay.delayLyricsHelp,
+                            resetHelp: L10n.MenuBar.resetOffsetHelp,
+                            incrementHelp: L10n.Overlay.advanceLyricsHelp,
+                            isEnabled: canAdjustOffset,
+                            isDecrementDisabled: !canAdjustOffset || model.userOffset <= -15,
+                            isIncrementDisabled: !canAdjustOffset || model.userOffset >= 15,
+                            onDecrement: { model.adjustOffset(by: -AppModel.offsetStep(for: NSEvent.modifierFlags)) },
+                            onReset: { model.resetOffset() },
+                            onIncrement: { model.adjustOffset(by: AppModel.offsetStep(for: NSEvent.modifierFlags)) }
+                        )
+                    }
+
+                    if let mismatchSeconds = syncedDurationMismatchSeconds {
+                        HStack(spacing: 5) {
+                            Image(systemName: "exclamationmark.circle")
+                                .font(.system(size: 10, weight: .semibold))
+                                .foregroundStyle(.orange)
+                                .accessibilityHidden(true)
+
+                            Text(L10n.MenuBar.durationMismatchWarning(mismatchSeconds))
+                                .font(.system(size: 10, weight: .medium))
+                                .foregroundStyle(colorScheme == .dark ? Color.orange.opacity(0.92) : Color.orange)
+                                .lineLimit(1)
+                                .truncationMode(.tail)
+                        }
+                        .padding(.leading, 30)
+                        .accessibilityElement(children: .combine)
+                        .transition(bannerTransition)
+                    }
                 }
                 .transition(bannerTransition)
 
@@ -322,6 +362,10 @@ struct MenuBarView: View {
 
     private var translationTogglePill: some View {
         let isOn = model.settings.showTranslation
+        let lacksTranslation = model.lyricsState.document.map { !$0.hasTranslation } ?? false
+        let helpText = lacksTranslation
+            ? "\(L10n.Settings.showTranslation) · \(L10n.MenuBar.translationUnavailable)"
+            : L10n.Settings.showTranslation
 
         return Button {
             withAnimation(reduceMotion ? LyriftMotion.micro : LyriftMotion.snappy) {
@@ -336,26 +380,55 @@ struct MenuBarView: View {
                     .lineLimit(1)
             }
             .foregroundStyle(isOn ? Color.accentColor : Color.secondary)
+            .opacity(lacksTranslation ? 0.68 : 1.0)
             .frame(height: 20)
         }
         .buttonStyle(
             MenuBarPillButtonStyle(
                 tint: isOn ? .accentColor : nil,
-                isEmphasized: isOn,
+                isEmphasized: isOn && !lacksTranslation,
                 horizontalPadding: 9,
                 verticalPadding: 2,
                 pressedScale: 0.95
             )
         )
         .animation(reduceMotion ? LyriftMotion.micro : LyriftMotion.snappy, value: isOn)
-        .help(L10n.Settings.showTranslation)
+        .help(helpText)
+        .accessibilityLabel(L10n.Settings.showTranslation)
         .accessibilityValue(isOn ? L10n.MenuBar.tileLyricsOn : L10n.MenuBar.tileLyricsOff)
+        .accessibilityHint(lacksTranslation ? L10n.MenuBar.translationUnavailable : "")
+        .accessibilityAddTraits(isOn ? [.isButton, .isSelected] : .isButton)
     }
 
     // MARK: - 6. Footer Action Bar
 
     private var footerRow: some View {
         HStack(spacing: 4) {
+            Button {
+                model.openFullLyricsWindow()
+            } label: {
+                HStack(spacing: 4.5) {
+                    Image(systemName: "text.quote")
+                        .font(.system(size: 11, weight: .medium))
+                    Text(L10n.MenuBar.fullLyricsButton)
+                        .font(.system(size: 11.5, weight: .medium))
+                        .lineLimit(1)
+                }
+                .foregroundStyle(.primary)
+            }
+            .buttonStyle(
+                .lyriftTactile(
+                    shape: .capsule,
+                    tone: .adaptive,
+                    pressedScale: 0.95,
+                    horizontalPadding: 8,
+                    verticalPadding: 4.5
+                )
+            )
+            .help(L10n.MenuBar.fullLyricsButton)
+
+            Spacer(minLength: 4)
+
             Button {
                 model.resetOverlayPosition()
             } label: {
@@ -381,31 +454,6 @@ struct MenuBarView: View {
             Spacer(minLength: 4)
 
             Button {
-                model.openSettingsWindow()
-            } label: {
-                HStack(spacing: 4.5) {
-                    Image(systemName: "gearshape")
-                        .font(.system(size: 11, weight: .medium))
-                    Text(L10n.MenuBar.settingsShortcut)
-                        .font(.system(size: 11.5, weight: .medium))
-                        .lineLimit(1)
-                }
-                .foregroundStyle(.primary)
-            }
-            .buttonStyle(
-                .lyriftTactile(
-                    shape: .capsule,
-                    tone: .adaptive,
-                    pressedScale: 0.95,
-                    horizontalPadding: 8,
-                    verticalPadding: 4.5
-                )
-            )
-            .keyboardShortcut(",", modifiers: .command)
-
-            Spacer(minLength: 4)
-
-            Button {
                 NSApplication.shared.terminate(nil)
             } label: {
                 HStack(spacing: 4.5) {
@@ -426,6 +474,7 @@ struct MenuBarView: View {
                     verticalPadding: 4.5
                 )
             )
+            .keyboardShortcut("q", modifiers: .command)
         }
     }
 
@@ -460,6 +509,18 @@ struct MenuBarView: View {
 
     private var showTimingOffsetRow: Bool {
         model.snapshot.track != nil && model.lyricsState != .notApplicable
+    }
+
+    private var syncedDurationMismatchSeconds: Int? {
+        guard let track = model.snapshot.track,
+              let doc = model.lyricsState.document,
+              doc.kind == .synced,
+              let mismatch = doc.durationMismatch(against: track.duration),
+              mismatch > 4
+        else {
+            return nil
+        }
+        return Int(mismatch.rounded())
     }
 
     var isPlaying: Bool {
@@ -555,6 +616,7 @@ struct MenuBarView: View {
         let isLyricsNotFoundBannerVisible: Bool
         let isLyricsPickerExpanded: Bool
         let showTimingOffsetRow: Bool
+        let hasDurationMismatchWarning: Bool
     }
 
     private var layoutAnimationKey: LayoutAnimationKey {
@@ -573,7 +635,8 @@ struct MenuBarView: View {
             isLyricsFailedWithTrack: isLyricsFailed && model.snapshot.track != nil,
             isLyricsNotFoundBannerVisible: isLyricsNotFoundBannerVisible,
             isLyricsPickerExpanded: isLyricsPickerExpanded && canSearchLyrics,
-            showTimingOffsetRow: showTimingOffsetRow
+            showTimingOffsetRow: showTimingOffsetRow,
+            hasDurationMismatchWarning: syncedDurationMismatchSeconds != nil
         )
     }
 }
