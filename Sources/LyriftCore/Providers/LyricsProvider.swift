@@ -537,6 +537,8 @@ public enum LyricsFetchStatus: Equatable, Sendable {
 
 public struct LyricsFetchResult: Equatable, Sendable {
     public let status: LyricsFetchStatus
+    /// The providers could not be reached, so `status` carries cached lyrics that a lookup may still improve on.
+    public let isOfflineFallback: Bool
 
     public var document: LyricsDocument? {
         if case let .found(doc, _) = status {
@@ -559,17 +561,14 @@ public struct LyricsFetchResult: Equatable, Sendable {
         return nil
     }
 
-    public init(status: LyricsFetchStatus) {
+    public init(status: LyricsFetchStatus, isOfflineFallback: Bool = false) {
         self.status = status
+        self.isOfflineFallback = isOfflineFallback
     }
 
     /// Backward-compatible initializer.
     public init(document: LyricsDocument?, fromCache: Bool) {
-        if let document {
-            self.status = .found(document, fromCache: fromCache)
-        } else {
-            self.status = .notFound
-        }
+        self.init(status: document.map { .found($0, fromCache: fromCache) } ?? .notFound)
     }
 }
 
@@ -611,60 +610,54 @@ public actor LyricsService {
         let document: LyricsDocument
     }
 
-    private enum FetchEvent: Sendable {
-        case provider(index: Int, id: LyricsProviderID, outcome: Result<LyricsDocument?, Error>)
+    private enum ProviderEvent<Output: Sendable>: Sendable {
+        case answer(index: Int, Result<Output, Error>)
         case softDeadline
         case hardDeadline
     }
 
-    public func fetchLyrics(
-        for track: Track,
-        preference: ProviderPreference,
-        forceRefresh: Bool = false
-    ) async -> LyricsFetchResult {
-        // Short-circuit advertisements and podcast episodes without hitting cache or network.
-        guard track.isMusicTrack else {
-            return LyricsFetchResult(status: .notFound)
-        }
-
-        // A manual choice always wins, including over a forced refresh (e.g. after clearing the cache).
-        if let selected = await cache.loadUserSelection(for: track) {
-            return LyricsFetchResult(status: .found(selected, fromCache: true))
-        }
-
-        if !forceRefresh {
-            if let cached = await cache.loadLyrics(for: track, preference: preference) {
-                if cached.isUserSelected {
-                    // Migrate choices made before selections had their own store.
-                    await cache.saveUserSelection(cached, for: track)
-                }
-                return LyricsFetchResult(status: .found(cached, fromCache: true))
-            }
-            if await cache.isNegativelyCached(for: track, preference: preference) {
-                return LyricsFetchResult(status: .notFound)
-            }
-        }
-
-        let ordered: [(index: Int, id: LyricsProviderID, provider: any LyricsProvider)] =
-            preference.providerOrder.enumerated().compactMap { index, id in
-                providers[id].map { (index, id, $0) }
-            }
-        var successes: [RankedDocument] = []
-        var notFoundCount = 0
+    private struct ProviderAnswers<Output: Sendable> {
+        var successes: [(orderIndex: Int, output: Output)] = []
         var failures: [(orderIndex: Int, error: Error)] = []
-        var pending = Set(ordered.map(\.index))
+        var pending: Set<Int>
         var softDeadlinePassed = false
+
+        var orderedFailures: [(orderIndex: Int, error: Error)] {
+            failures.sorted { $0.orderIndex < $1.orderIndex }
+        }
+
+        /// Providers that may still have something to offer: abandoned, timed out or unreachable.
+        var unanswered: Set<Int> {
+            pending.union(failures.filter { LyricsProviderError.isTransient($0.error) }.map(\.orderIndex))
+        }
+
+        /// Providers that did not say whether they have lyrics, including those that rejected the request.
+        var unsettled: Set<Int> {
+            pending.union(failures.map(\.orderIndex))
+        }
+    }
+
+    /// Asks all providers at once and collects answers until `isSatisfied`, every provider has answered, or the
+    /// hard deadline passes. Order indices are positions in `order`.
+    private func askProviders<Output: Sendable>(
+        in order: [LyricsProviderID],
+        _ request: @escaping @Sendable (any LyricsProvider) async throws -> Output,
+        until isSatisfied: (ProviderAnswers<Output>) -> Bool
+    ) async -> ProviderAnswers<Output> {
+        let asked = order.enumerated().compactMap { index, id in
+            providers[id].map { (index: index, id: id, provider: $0) }
+        }
+        var answers = ProviderAnswers<Output>(pending: Set(asked.map(\.index)))
         let softDeadline = softDeadlineNanoseconds
         let hardDeadline = hardDeadlineNanoseconds
 
-        await withTaskGroup(of: FetchEvent.self) { group in
-            for entry in ordered {
+        await withTaskGroup(of: ProviderEvent<Output>.self) { group in
+            for (index, _, provider) in asked {
                 group.addTask {
                     do {
-                        let document = try await entry.provider.fetchLyrics(for: track)
-                        return .provider(index: entry.index, id: entry.id, outcome: .success(document))
+                        return .answer(index: index, .success(try await request(provider)))
                     } catch {
-                        return .provider(index: entry.index, id: entry.id, outcome: .failure(error))
+                        return .answer(index: index, .failure(error))
                     }
                 }
             }
@@ -677,53 +670,123 @@ public actor LyricsService {
                 return .hardDeadline
             }
 
-            eventLoop: for await event in group {
+            for await event in group {
                 switch event {
-                case let .provider(index, _, outcome):
-                    pending.remove(index)
-                    switch outcome {
-                    case .success(let document?):
-                        successes.append(RankedDocument(orderIndex: index, document: document))
-                    case .success(nil):
-                        notFoundCount += 1
-                    case .failure(let error):
-                        failures.append((index, error))
-                    }
+                case let .answer(index, .success(output)):
+                    answers.pending.remove(index)
+                    answers.successes.append((index, output))
+                case let .answer(index, .failure(error)):
+                    answers.pending.remove(index)
+                    answers.failures.append((index, error))
                 case .softDeadline:
-                    softDeadlinePassed = true
+                    answers.softDeadlinePassed = true
                 case .hardDeadline:
-                    for entry in ordered where pending.contains(entry.index) {
-                        failures.append((entry.index, LyricsProviderError.timedOut(provider: entry.id)))
+                    for entry in asked where answers.pending.contains(entry.index) {
+                        answers.failures.append((entry.index, LyricsProviderError.timedOut(provider: entry.id)))
                     }
-                    pending.removeAll()
+                    answers.pending.removeAll()
                 }
-
-                if pending.isEmpty {
-                    break eventLoop
-                }
-                if let best = Self.best(of: successes, for: track), best.document.kind == .synced {
-                    // Nothing still pending can outrank a duration-matched synced result from an earlier provider.
-                    let isUnbeatable = Self.durationTier(best.document, for: track) == 0
-                        && pending.allSatisfy { $0 > best.orderIndex }
-                    if isUnbeatable || softDeadlinePassed {
-                        break eventLoop
-                    }
+                if answers.pending.isEmpty || isSatisfied(answers) {
+                    break
                 }
             }
             group.cancelAll()
         }
+        return answers
+    }
 
-        if let best = Self.best(of: successes, for: track) {
-            await cache.saveLyrics(best.document, for: track)
-            return LyricsFetchResult(status: .found(best.document, fromCache: false))
+    /// - Parameter showMeanwhile: Receives cached lyrics worth showing while the providers are asked for better ones.
+    public func fetchLyrics(
+        for track: Track,
+        preference: ProviderPreference,
+        forceRefresh: Bool = false,
+        showMeanwhile: (@Sendable (LyricsDocument) async -> Void)? = nil
+    ) async -> LyricsFetchResult {
+        // Short-circuit advertisements and podcast episodes without hitting cache or network.
+        guard track.isMusicTrack else {
+            return LyricsFetchResult(status: .notFound)
         }
 
-        let orderedFailures = failures.sorted { $0.orderIndex < $1.orderIndex }
-        let hasTransientFailure = orderedFailures.contains { LyricsProviderError.isTransient($0.error) }
-        if orderedFailures.isEmpty || (notFoundCount > 0 && !hasTransientFailure) {
+        // A manual choice always wins, including over a forced refresh (e.g. after clearing the cache).
+        if let selected = await cache.loadUserSelection(for: track) {
+            return LyricsFetchResult(status: .found(selected, fromCache: true))
+        }
+
+        if !forceRefresh, let cached = await cache.loadLyrics(for: track, preference: preference) {
+            if cached.isUserSelected {
+                // Migrate choices made before selections had their own store.
+                await cache.saveUserSelection(cached, for: track)
+            }
+            return LyricsFetchResult(status: .found(cached, fromCache: true))
+        }
+
+        // Cached lyrics that do not settle this lookup but may still beat what it finds.
+        let cached = await cache.loadFallbackLyrics(for: track, preference: preference)
+        // A forced refresh has to report its own outcome instead of quietly showing the old lyrics.
+        let fallback = forceRefresh ? nil : cached
+        if !forceRefresh, await cache.isNegativelyCached(for: track, preference: preference) {
+            return LyricsFetchResult(document: fallback, fromCache: true)
+        }
+        if let fallback {
+            await showMeanwhile?(fallback)
+        }
+
+        let order = preference.providerOrder
+        let answers = await askProviders(in: order) { provider in
+            try await provider.fetchLyrics(for: track)
+        } until: { answers in
+            guard let best = Self.best(of: Self.rankedDocuments(in: answers), for: track),
+                  best.document.kind == .synced
+            else {
+                return false
+            }
+            return answers.softDeadlinePassed || Self.isUnbeatable(best, by: answers.pending, for: track)
+        }
+
+        let unsettled = answers.unsettled
+        if let bestFound = Self.best(of: Self.rankedDocuments(in: answers), for: track) {
+            var best = bestFound
+            if let cached, let cachedIndex = order.firstIndex(of: cached.provider), unsettled.contains(cachedIndex) {
+                // The provider of the cached lyrics did not take them back, so only better ones may replace them.
+                let rankedCached = RankedDocument(orderIndex: cachedIndex, document: cached)
+                best = Self.best(of: [bestFound, rankedCached], for: track) ?? bestFound
+            }
+
+            let canImprove = !Self.isUnbeatable(best, by: unsettled, for: track)
+            // Skipping the track cancels the lookup, which says nothing about the providers still pending. One that
+            // was cut off mid-search may even report the plain text it had so far as its answer.
+            let isAbandoned = Task.isCancelled && (canImprove || best.document.kind != .synced)
+            if !isAbandoned {
+                let isDifferentEdit = best.document.kind == .synced && Self.durationTier(best.document, for: track) == 2
+                let isWorthRechecking = isDifferentEdit
+                    || best.document.kind == .instrumental
+                    || !LyricsCache.isCacheCompatible(best.document, with: preference)
+                await cache.saveLyrics(
+                    best.document,
+                    for: track,
+                    resolvedPreference: preference,
+                    isConclusive: !(canImprove && isWorthRechecking)
+                )
+            }
+            return LyricsFetchResult(status: .found(best.document, fromCache: best.document != bestFound.document))
+        }
+
+        let unanswered = answers.unanswered
+        if let fallback {
+            if unanswered.isEmpty {
+                await cache.recordNotFound(for: track, preference: preference)
+            }
+            return LyricsFetchResult(
+                status: .found(fallback, fromCache: true),
+                isOfflineFallback: !unanswered.isEmpty
+            )
+        }
+
+        let failures = answers.orderedFailures
+        if failures.isEmpty || (!answers.successes.isEmpty && unanswered.isEmpty) {
             // A provider that keeps rejecting requests (e.g. anti-bot API errors) must not turn every
             // lookup into a "failed" state that is retried forever; the others already said "not found".
-            for failure in orderedFailures {
+            for failure in failures {
                 Self.logger.notice("Lyrics provider rejected lookup: \(failure.error.localizedDescription, privacy: .public)")
             }
             await cache.recordNotFound(for: track, preference: preference)
@@ -731,8 +794,14 @@ public actor LyricsService {
         }
 
         // Never negatively cache transient network/server errors.
-        let description = orderedFailures.map(\.error.localizedDescription).joined(separator: "; ")
+        let description = failures.map(\.error.localizedDescription).joined(separator: "; ")
         return LyricsFetchResult(status: .failed(description))
+    }
+
+    private static func rankedDocuments(in answers: ProviderAnswers<LyricsDocument?>) -> [RankedDocument] {
+        answers.successes.compactMap { success in
+            success.output.map { RankedDocument(orderIndex: success.orderIndex, document: $0) }
+        }
     }
 
     private static func best(of successes: [RankedDocument], for track: Track) -> RankedDocument? {
@@ -741,6 +810,17 @@ public actor LyricsService {
             let rhsRank = (kindPriority(rhs.document.kind), durationTier(rhs.document, for: track), rhs.orderIndex)
             return lhsRank < rhsRank
         }
+    }
+
+    /// Whether no provider in `others` can still outrank `best`: there is none left, or `best` is synced, timed
+    /// against the same recording and from an earlier provider.
+    private static func isUnbeatable(_ best: RankedDocument, by others: Set<Int>, for track: Track) -> Bool {
+        if others.isEmpty {
+            return true
+        }
+        return best.document.kind == .synced
+            && durationTier(best.document, for: track) == 0
+            && others.allSatisfy { $0 > best.orderIndex }
     }
 
     /// `0`: timed against the same recording; `1`: unknown; `2`: a different edit of the song.
@@ -759,34 +839,12 @@ public actor LyricsService {
             return ([], nil)
         }
 
-        let orderedIDs = preference.providerOrder
-        var providerResults: [(orderIndex: Int, candidates: [LyricsSearchCandidate])] = []
-        var failures: [(orderIndex: Int, message: String)] = []
-
-        await withTaskGroup(of: (Int, Result<[LyricsSearchCandidate], Error>).self) { group in
-            for (index, providerID) in orderedIDs.enumerated() {
-                guard let provider = providers[providerID] else { continue }
-                group.addTask {
-                    do {
-                        let results = try await provider.searchCandidates(query: trimmedQuery, for: track)
-                        return (index, .success(results))
-                    } catch {
-                        return (index, .failure(error))
-                    }
-                }
-            }
-
-            for await (index, outcome) in group {
-                switch outcome {
-                case let .success(items):
-                    if !items.isEmpty {
-                        providerResults.append((index, items))
-                    }
-                case let .failure(error):
-                    failures.append((index, error.localizedDescription))
-                }
-            }
+        let answers = await askProviders(in: preference.providerOrder) { provider in
+            try await provider.searchCandidates(query: trimmedQuery, for: track)
+        } until: { answers in
+            answers.softDeadlinePassed && answers.successes.contains { !$0.output.isEmpty }
         }
+        let providerResults = answers.successes.filter { !$0.output.isEmpty }
 
         if !providerResults.isEmpty {
             let maxTotal = 15
@@ -798,7 +856,7 @@ public actor LyricsService {
             var combined: [(orderIndex: Int, candidate: LyricsSearchCandidate)] = []
 
             for entry in providerResults.sorted(by: { $0.orderIndex < $1.orderIndex }) {
-                let sortedProviderCandidates = entry.candidates.sorted { lhs, rhs in
+                let sortedProviderCandidates = entry.output.sorted { lhs, rhs in
                     let lhsRank = Self.syncedCandidatePriority(lhs.hasSyncedLyrics)
                     let rhsRank = Self.syncedCandidatePriority(rhs.hasSyncedLyrics)
                     if lhsRank != rhsRank {
@@ -829,15 +887,10 @@ public actor LyricsService {
             return (Array(ranked.prefix(maxTotal).map(\.candidate)), nil)
         }
 
-        if !failures.isEmpty {
-            let message = failures
-                .sorted { $0.orderIndex < $1.orderIndex }
-                .map(\.message)
-                .joined(separator: "; ")
-            return ([], message)
+        guard !answers.failures.isEmpty else {
+            return ([], nil)
         }
-
-        return ([], nil)
+        return ([], answers.orderedFailures.map(\.error.localizedDescription).joined(separator: "; "))
     }
 
     public func selectCandidate(

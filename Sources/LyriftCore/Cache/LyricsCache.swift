@@ -1,10 +1,48 @@
 import Foundation
 import OSLog
 
+/// A cached document plus how the lookup that chose it went. The extra keys sit next to the document's
+/// own, so files written before they existed, and older app versions reading newer files, keep working.
+private struct CachedLyrics: Codable {
+    let document: LyricsDocument
+    /// The preference whose lookup settled on this document, whichever provider it came from.
+    let resolvedPreference: ProviderPreference?
+    /// Set when a provider that could have done better did not answer.
+    let recheckAfter: Date?
+
+    private enum CodingKeys: String, CodingKey {
+        case resolvedPreference
+        case recheckAfter
+    }
+
+    init(document: LyricsDocument, resolvedPreference: ProviderPreference?, recheckAfter: Date?) {
+        self.document = document
+        self.resolvedPreference = resolvedPreference
+        self.recheckAfter = recheckAfter
+    }
+
+    init(from decoder: Decoder) throws {
+        self.document = try LyricsDocument(from: decoder)
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        // Unreadable bookkeeping (e.g. a preference added by a newer version) must not cost the lyrics.
+        self.resolvedPreference = try? container.decodeIfPresent(ProviderPreference.self, forKey: .resolvedPreference)
+        self.recheckAfter = try? container.decodeIfPresent(Date.self, forKey: .recheckAfter)
+    }
+
+    func encode(to encoder: Encoder) throws {
+        try document.encode(to: encoder)
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encodeIfPresent(resolvedPreference, forKey: .resolvedPreference)
+        try container.encodeIfPresent(recheckAfter, forKey: .recheckAfter)
+    }
+}
+
 public actor LyricsCache {
     public static let syncedTTL: TimeInterval = 30 * 24 * 60 * 60
     public static let plainTTL: TimeInterval = 24 * 60 * 60
     public static let negativeCacheTTL: TimeInterval = 10 * 60
+    /// How long an inconclusive lookup is served before the providers are asked again.
+    public static let inconclusiveRecheckInterval: TimeInterval = 10 * 60
     public static let defaultMaxDiskEntries: Int = 500
 
     private static let maxNegativeEntries: Int = 256
@@ -19,7 +57,7 @@ public actor LyricsCache {
     private let maxDiskEntries: Int
     private let clock: @Sendable () -> Date
 
-    private var memoryLyrics: [String: LyricsDocument] = [:]
+    private var memoryLyrics: [String: CachedLyrics] = [:]
     private var memoryAccessOrder: [String] = []
     private var negativeCache: [String: Date] = [:]
     private var offsets: [String: TimeInterval]?
@@ -105,20 +143,57 @@ public actor LyricsCache {
         }
     }
 
+    /// Cached lyrics that answer a lookup under `preference` without asking any provider.
     public func loadLyrics(for track: Track, preference: ProviderPreference = .auto) -> LyricsDocument? {
+        guard let cached = loadEntry(for: track) else {
+            return nil
+        }
+        if cached.document.isUserSelected {
+            return cached.document
+        }
+        if let recheckAfter = cached.recheckAfter, clock() >= recheckAfter {
+            return nil
+        }
+        guard cached.resolvedPreference == preference || isReusable(cached, for: track, under: preference) else {
+            return nil
+        }
+        return cached.document
+    }
+
+    /// Whether lyrics chosen under another (or an unrecorded) preference also settle a lookup under `preference`.
+    private func isReusable(_ cached: CachedLyrics, for track: Track, under preference: ProviderPreference) -> Bool {
+        guard Self.isCacheCompatible(cached.document, with: preference) else {
+            return false
+        }
+        if cached.resolvedPreference == .lrclibOnly {
+            // The other providers were never asked. Only synced lyrics for this very recording make that moot.
+            return cached.document.kind == .synced && LyricsService.durationTier(cached.document, for: track) == 0
+        }
+        return true
+    }
+
+    /// Cached lyrics worth showing when asking the providers again yields nothing better.
+    public func loadFallbackLyrics(for track: Track, preference: ProviderPreference) -> LyricsDocument? {
+        guard let document = loadEntry(for: track)?.document,
+              preference.providerOrder.contains(document.provider)
+        else {
+            return nil
+        }
+        return document
+    }
+
+    private func loadEntry(for track: Track) -> CachedLyrics? {
         let diskKey = track.diskCacheKey
         let legacyKey = track.cacheKey
 
         if let cached = memoryLyrics[diskKey] {
-            if isExpired(cached) {
+            if isExpired(cached.document) {
                 removeFromMemory(key: diskKey)
                 removeDiskFiles(primaryKey: diskKey, legacyKey: legacyKey)
                 return nil
             }
-            guard Self.isCacheCompatible(cached, with: preference) else {
-                return nil
-            }
             touchMemoryKey(diskKey)
+            markRecentlyUsed(lyricsFileURL(forKey: diskKey))
             return cached
         }
 
@@ -135,32 +210,55 @@ public actor LyricsCache {
             return nil
         }
 
-        let decoded: LyricsDocument
+        let decoded: CachedLyrics
         do {
             let data = try Data(contentsOf: targetURL)
-            decoded = try decoder.decode(LyricsDocument.self, from: data)
+            decoded = try decoder.decode(CachedLyrics.self, from: data)
         } catch {
             Self.logger.error("Failed to read/decode cached lyrics at \(targetURL.lastPathComponent, privacy: .public): \(error.localizedDescription, privacy: .public)")
             return nil
         }
 
-        if isExpired(decoded) {
+        if isExpired(decoded.document) {
             removeFile(at: targetURL)
             return nil
         }
 
         storeInMemory(decoded, forKey: diskKey)
-        guard Self.isCacheCompatible(decoded, with: preference) else {
-            return nil
-        }
+        markRecentlyUsed(targetURL)
         return decoded
     }
 
-    public func saveLyrics(_ document: LyricsDocument, for track: Track) {
+    /// Disk eviction removes the files with the oldest modification date first.
+    private func markRecentlyUsed(_ url: URL) {
+        do {
+            try FileManager.default.setAttributes([.modificationDate: Date()], ofItemAtPath: url.path)
+        } catch {
+            // Only the eviction order suffers, e.g. when the system purged the caches folder.
+            Self.logger.debug("Failed to mark \(url.lastPathComponent, privacy: .public) as used: \(error.localizedDescription, privacy: .public)")
+        }
+    }
+
+    /// - Parameters:
+    ///   - resolvedPreference: The preference whose lookup chose `document`; later lookups under it reuse the
+    ///     document even if it came from a less preferred provider.
+    ///   - isConclusive: `false` if a provider that could have done better did not answer, so the lookup
+    ///     is worth repeating after `inconclusiveRecheckInterval`.
+    public func saveLyrics(
+        _ document: LyricsDocument,
+        for track: Track,
+        resolvedPreference: ProviderPreference? = nil,
+        isConclusive: Bool = true
+    ) {
+        let entry = CachedLyrics(
+            document: document,
+            resolvedPreference: resolvedPreference,
+            recheckAfter: isConclusive ? nil : clock().addingTimeInterval(Self.inconclusiveRecheckInterval)
+        )
         let diskKey = track.diskCacheKey
         let legacyKey = track.cacheKey
         clearNegativeCache(forDiskKey: diskKey)
-        storeInMemory(document, forKey: diskKey)
+        storeInMemory(entry, forKey: diskKey)
 
         _ = ensureDiskEntryCount()
 
@@ -169,7 +267,7 @@ public actor LyricsCache {
         let existedBefore = fm.fileExists(atPath: fileURL.path)
 
         do {
-            let data = try encoder.encode(document)
+            let data = try encoder.encode(entry)
             try data.write(to: fileURL, options: .atomic)
             if !existedBefore {
                 cachedDiskEntryCount = (cachedDiskEntryCount ?? 0) + 1
@@ -259,6 +357,10 @@ public actor LyricsCache {
 
     public func saveOffset(_ offset: TimeInterval, for track: Track) {
         var map = loadOffsetsIfNeeded()
+        if offsets == nil {
+            // The file exists but still cannot be read; saving would replace it.
+            setAsideUnreadableOffsets()
+        }
         let rounded = (offset * 100).rounded() / 100
         let diskKey = track.diskCacheKey
         let legacyKey = track.cacheKey
@@ -377,8 +479,8 @@ public actor LyricsCache {
         clock().timeIntervalSince(document.fetchedAt) >= Self.ttl(for: document)
     }
 
-    private func storeInMemory(_ document: LyricsDocument, forKey key: String) {
-        memoryLyrics[key] = document
+    private func storeInMemory(_ entry: CachedLyrics, forKey key: String) {
+        memoryLyrics[key] = entry
         touchMemoryKey(key)
         while memoryAccessOrder.count > maxMemoryEntries {
             let evicted = memoryAccessOrder.removeFirst()
@@ -478,6 +580,19 @@ public actor LyricsCache {
         }
     }
 
+    /// The next save rewrites the whole file, which would destroy every offset that might still be recoverable.
+    private func setAsideUnreadableOffsets() {
+        let backupURL = offsetsFileURL.deletingPathExtension().appendingPathExtension("unreadable.json")
+        do {
+            if FileManager.default.fileExists(atPath: backupURL.path) {
+                try FileManager.default.removeItem(at: backupURL)
+            }
+            try FileManager.default.moveItem(at: offsetsFileURL, to: backupURL)
+        } catch {
+            Self.logger.error("Failed to set aside the unreadable offsets file: \(error.localizedDescription, privacy: .public)")
+        }
+    }
+
     private func loadOffsetsIfNeeded() -> [String: TimeInterval] {
         if let offsets {
             return offsets
@@ -493,7 +608,11 @@ public actor LyricsCache {
             return decoded
         } catch {
             Self.logger.error("Failed to read/decode offsets file: \(error.localizedDescription, privacy: .public)")
-            offsets = [:]
+            // Any other error may be temporary, so the next access tries to read the file again.
+            if error is DecodingError {
+                setAsideUnreadableOffsets()
+                offsets = [:]
+            }
             return [:]
         }
     }
