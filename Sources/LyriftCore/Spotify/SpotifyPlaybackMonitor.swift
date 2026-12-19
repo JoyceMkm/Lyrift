@@ -13,9 +13,10 @@ public enum PlaybackMonitorEvent: Equatable, Sendable {
 ///    The observer is registered with `.deliverImmediately`: AppKit suspends distributed notification
 ///    delivery while an app is inactive, and a menu bar app is almost never active, so the default
 ///    (coalescing) registration would only deliver a stale notification once the user opens the menu.
-/// 2. Tracks Spotify launch, termination, and foreground activation via `NSWorkspace`.
+/// 2. Tracks Spotify launch, termination, foreground activation, and system/display wake via `NSWorkspace`.
 /// 3. Periodically performs adaptive low-power drift / seek correction via `SpotifyBridgeProtocol`
-///    using coalesced `ContinuousClock` sleeps.
+///    using coalesced `ContinuousClock` sleeps, and silently probes Automation permission recovery
+///    without triggering TCC prompts.
 public final class SpotifyPlaybackMonitor: @unchecked Sendable {
     public static let playbackStateNotification = Notification.Name("com.spotify.client.PlaybackStateChanged")
 
@@ -86,6 +87,8 @@ public final class SpotifyPlaybackMonitor: @unchecked Sendable {
         var launchObserver: NSObjectProtocol?
         var terminateObserver: NSObjectProtocol?
         var activateObserver: NSObjectProtocol?
+        var wakeObserver: NSObjectProtocol?
+        var screenWakeObserver: NSObjectProtocol?
         var syncTask: Task<Void, Never>?
         var activeSleepTask: Task<Void, Never>?
         var activeSleepID: UInt64 = 0
@@ -116,6 +119,8 @@ public final class SpotifyPlaybackMonitor: @unchecked Sendable {
         let launchObserver: NSObjectProtocol?
         let terminateObserver: NSObjectProtocol?
         let activateObserver: NSObjectProtocol?
+        let wakeObserver: NSObjectProtocol?
+        let screenWakeObserver: NSObjectProtocol?
         let continuation: AsyncStream<PlaybackMonitorEvent>.Continuation?
     }
 
@@ -126,6 +131,7 @@ public final class SpotifyPlaybackMonitor: @unchecked Sendable {
     private let boostDuration: TimeInterval
     private let quickConfirmDelayNanoseconds: UInt64
     private let notificationConfirmDelayNanoseconds: UInt64
+    private let trackStartFollowUpConfirmDelayNanoseconds: UInt64
     private let launchConfirmDelayNanoseconds: UInt64
     private let workspaceSpotifyMatcher: @Sendable (Notification) -> Bool
     private let initialIsSpotifyFrontmost: @Sendable () -> Bool
@@ -143,6 +149,7 @@ public final class SpotifyPlaybackMonitor: @unchecked Sendable {
             boostDuration: 6.0,
             quickConfirmDelayNanoseconds: 180_000_000,
             notificationConfirmDelayNanoseconds: 200_000_000,
+            trackStartFollowUpConfirmDelayNanoseconds: 700_000_000,
             launchConfirmDelayNanoseconds: 600_000_000,
             workspaceSpotifyMatcher: Self.isSpotifyWorkspaceNotification,
             initialIsSpotifyFrontmost: Self.defaultIsSpotifyFrontmost
@@ -157,6 +164,7 @@ public final class SpotifyPlaybackMonitor: @unchecked Sendable {
         boostDuration: TimeInterval = 6.0,
         quickConfirmDelayNanoseconds: UInt64 = 180_000_000,
         notificationConfirmDelayNanoseconds: UInt64 = 200_000_000,
+        trackStartFollowUpConfirmDelayNanoseconds: UInt64 = 700_000_000,
         launchConfirmDelayNanoseconds: UInt64 = 600_000_000,
         workspaceSpotifyMatcher: @escaping @Sendable (Notification) -> Bool = SpotifyPlaybackMonitor.isSpotifyWorkspaceNotification,
         initialIsSpotifyFrontmost: @escaping @Sendable () -> Bool = SpotifyPlaybackMonitor.defaultIsSpotifyFrontmost,
@@ -169,6 +177,7 @@ public final class SpotifyPlaybackMonitor: @unchecked Sendable {
         self.boostDuration = boostDuration
         self.quickConfirmDelayNanoseconds = quickConfirmDelayNanoseconds
         self.notificationConfirmDelayNanoseconds = notificationConfirmDelayNanoseconds
+        self.trackStartFollowUpConfirmDelayNanoseconds = trackStartFollowUpConfirmDelayNanoseconds
         self.launchConfirmDelayNanoseconds = launchConfirmDelayNanoseconds
         self.workspaceSpotifyMatcher = workspaceSpotifyMatcher
         self.initialIsSpotifyFrontmost = initialIsSpotifyFrontmost
@@ -205,6 +214,11 @@ public final class SpotifyPlaybackMonitor: @unchecked Sendable {
 
     public func previousTrack() async throws {
         try await performControlCommand { try await bridge.previousTrack() }
+    }
+
+    public func seek(to position: TimeInterval) async throws {
+        let clamped = position.isFinite ? max(0, position) : 0
+        try await performControlCommand { try await bridge.seek(to: clamped) }
     }
 
     private func performControlCommand(_ operation: () async throws -> Void) async throws {
@@ -262,6 +276,7 @@ public final class SpotifyPlaybackMonitor: @unchecked Sendable {
             queue: nil
         ) { [weak self] notification in
             guard let self, self.workspaceSpotifyMatcher(notification) else { return }
+            self.bridge.invalidateProcessCache()
             self.scheduleQuickConfirmation(delayNanoseconds: self.launchConfirmDelayNanoseconds)
         }
 
@@ -282,6 +297,22 @@ public final class SpotifyPlaybackMonitor: @unchecked Sendable {
             self?.handleApplicationActivated(notification)
         }
 
+        let wakeObs = workspaceCenter.addObserver(
+            forName: NSWorkspace.didWakeNotification,
+            object: nil,
+            queue: nil
+        ) { [weak self] _ in
+            self?.handleSystemWake()
+        }
+
+        let screenWakeObs = workspaceCenter.addObserver(
+            forName: NSWorkspace.screensDidWakeNotification,
+            object: nil,
+            queue: nil
+        ) { [weak self] _ in
+            self?.handleSystemWake()
+        }
+
         let sync = Task { [weak self] in
             guard let self else { return }
             await self.pollBridge(forceEmit: true)
@@ -291,7 +322,14 @@ public final class SpotifyPlaybackMonitor: @unchecked Sendable {
                 switch outcome {
                 case .elapsed:
                     if Task.isCancelled { break }
-                    await self.pollBridge(forceEmit: false)
+                    let isPermissionDenied = self.lock.withLock { self.state.isPermissionDenied }
+                    if isPermissionDenied {
+                        if self.bridge.checkAutomationPermissionSilently() == true {
+                            await self.pollBridge(forceEmit: true)
+                        }
+                    } else {
+                        await self.pollBridge(forceEmit: false)
+                    }
                 case .rescheduled:
                     continue
                 case .cancelled:
@@ -308,6 +346,8 @@ public final class SpotifyPlaybackMonitor: @unchecked Sendable {
             state.launchObserver = launchObs
             state.terminateObserver = terminateObs
             state.activateObserver = activateObs
+            state.wakeObserver = wakeObs
+            state.screenWakeObserver = screenWakeObs
             state.syncTask = sync
             return true
         }
@@ -318,6 +358,8 @@ public final class SpotifyPlaybackMonitor: @unchecked Sendable {
             workspaceCenter.removeObserver(launchObs)
             workspaceCenter.removeObserver(terminateObs)
             workspaceCenter.removeObserver(activateObs)
+            workspaceCenter.removeObserver(wakeObs)
+            workspaceCenter.removeObserver(screenWakeObs)
         }
 
         return mySession
@@ -342,6 +384,8 @@ public final class SpotifyPlaybackMonitor: @unchecked Sendable {
                 launchObserver: state.launchObserver,
                 terminateObserver: state.terminateObserver,
                 activateObserver: state.activateObserver,
+                wakeObserver: state.wakeObserver,
+                screenWakeObserver: state.screenWakeObserver,
                 continuation: state.continuation
             )
             state.syncTask = nil
@@ -355,6 +399,8 @@ public final class SpotifyPlaybackMonitor: @unchecked Sendable {
             state.launchObserver = nil
             state.terminateObserver = nil
             state.activateObserver = nil
+            state.wakeObserver = nil
+            state.screenWakeObserver = nil
             state.continuation = nil
             state.isSpotifyFrontmost = false
             state.boostUntil = nil
@@ -380,11 +426,18 @@ public final class SpotifyPlaybackMonitor: @unchecked Sendable {
         if let observer = resources.activateObserver {
             workspaceCenter.removeObserver(observer)
         }
+        if let observer = resources.wakeObserver {
+            workspaceCenter.removeObserver(observer)
+        }
+        if let observer = resources.screenWakeObserver {
+            workspaceCenter.removeObserver(observer)
+        }
 
         resources.continuation?.finish()
     }
 
     private func handleSpotifyTerminated() {
+        bridge.invalidateProcessCache()
         let staleConfirmation = mutateState(now: nowProvider()) { events -> Task<Void, Never>? in
             guard state.continuation != nil else { return nil }
 
@@ -405,13 +458,56 @@ public final class SpotifyPlaybackMonitor: @unchecked Sendable {
         staleConfirmation?.cancel()
     }
 
+    private func handleSystemWake() {
+        let now = nowProvider()
+        let wakePlan = mutateState(now: now) { _ -> (isActive: Bool, isPermissionDenied: Bool, staleConfirm: Task<Void, Never>?) in
+            guard state.continuation != nil else {
+                return (false, false, nil)
+            }
+            let confirmTask = state.pendingConfirmTask
+            state.pendingConfirmTask = nil
+            let denied = state.isPermissionDenied
+            if !denied {
+                state.stateGeneration &+= 1
+                if state.latestSnapshot.isSpotifyRunning && state.latestSnapshot.status == .playing {
+                    extendBoostLocked(at: now)
+                }
+            }
+            return (true, denied, confirmTask)
+        }
+        wakePlan.staleConfirm?.cancel()
+        guard wakePlan.isActive else { return }
+
+        bridge.invalidateProcessCache()
+
+        Task { [weak self] in
+            guard let self else { return }
+            if wakePlan.isPermissionDenied {
+                if self.bridge.checkAutomationPermissionSilently() == true {
+                    await self.pollBridge(forceEmit: true)
+                }
+                return
+            }
+            await self.pollBridge(forceEmit: true)
+        }
+    }
+
     private func handleApplicationActivated(_ notification: Notification) {
         let isNowSpotify = workspaceSpotifyMatcher(notification)
         let now = nowProvider()
 
-        let shouldConfirm = mutateState(now: now) { _ -> Bool in
-            guard state.continuation != nil, state.isSpotifyFrontmost != isNowSpotify else {
-                return false
+        let activationPlan = mutateState(now: now) { _ -> (shouldConfirm: Bool, shouldProbePermission: Bool) in
+            guard state.continuation != nil else {
+                return (false, false)
+            }
+
+            if state.isPermissionDenied {
+                state.isSpotifyFrontmost = isNowSpotify
+                return (false, isNowSpotify)
+            }
+
+            guard state.isSpotifyFrontmost != isNowSpotify else {
+                return (false, false)
             }
 
             state.isSpotifyFrontmost = isNowSpotify
@@ -423,10 +519,17 @@ public final class SpotifyPlaybackMonitor: @unchecked Sendable {
             if isNowSpotify || isPlaying {
                 extendBoostLocked(at: now)
             }
-            return isPlaying && !state.isPermissionDenied
+            return (isPlaying, false)
         }
 
-        if shouldConfirm {
+        if activationPlan.shouldProbePermission {
+            Task { [weak self] in
+                guard let self else { return }
+                if self.bridge.checkAutomationPermissionSilently() == true {
+                    await self.pollBridge(forceEmit: true)
+                }
+            }
+        } else if activationPlan.shouldConfirm {
             scheduleQuickConfirmation()
         }
     }
@@ -450,9 +553,15 @@ public final class SpotifyPlaybackMonitor: @unchecked Sendable {
         let rawDuration = (userInfo["Duration"] as? NSNumber)?.doubleValue ?? 0
         let positionNumber = userInfo["Playback Position"] as? NSNumber
 
-        let shouldConfirm = mutateState(now: now) { events -> Bool in
+        enum NotificationConfirmPlan {
+            case none
+            case single
+            case trackStartDual
+        }
+
+        let confirmPlan = mutateState(now: now) { events -> NotificationConfirmPlan in
             guard state.continuation != nil else {
-                return false
+                return .none
             }
 
             state.stateGeneration &+= 1
@@ -467,7 +576,7 @@ public final class SpotifyPlaybackMonitor: @unchecked Sendable {
                 )
                 state.latestSnapshot = stopped
                 events.append(.snapshot(stopped))
-                return false
+                return .none
             }
 
             let previous = state.latestSnapshot
@@ -499,17 +608,30 @@ public final class SpotifyPlaybackMonitor: @unchecked Sendable {
             state.latestSnapshot = updated
             extendBoostLocked(at: now)
             events.append(.snapshot(updated))
-            return true
+            return (status == .playing && position < 0.5) ? .trackStartDual : .single
         }
 
-        if shouldConfirm {
+        switch confirmPlan {
+        case .none:
+            break
+        case .single:
             // Confirm exact playback position shortly after a notification event.
             scheduleQuickConfirmation(delayNanoseconds: notificationConfirmDelayNanoseconds)
+        case .trackStartDual:
+            // New track start: confirm at 200ms and again at 700ms so Spotify's ~500ms initial
+            // position stall is re-anchored immediately instead of waiting for a regular poll.
+            scheduleQuickConfirmation(
+                delayNanoseconds: notificationConfirmDelayNanoseconds,
+                followUpDelayNanoseconds: trackStartFollowUpConfirmDelayNanoseconds
+            )
         }
     }
 
-    private func scheduleQuickConfirmation(delayNanoseconds: UInt64? = nil) {
-        let delay = delayNanoseconds ?? quickConfirmDelayNanoseconds
+    private func scheduleQuickConfirmation(
+        delayNanoseconds: UInt64? = nil,
+        followUpDelayNanoseconds: UInt64? = nil
+    ) {
+        let firstDelay = delayNanoseconds ?? quickConfirmDelayNanoseconds
         let session: UInt64? = lock.withLock {
             guard state.continuation != nil else { return nil }
             return state.sessionID
@@ -517,14 +639,32 @@ public final class SpotifyPlaybackMonitor: @unchecked Sendable {
         guard let session else { return }
 
         let newTask = Task { [weak self] in
-            if delay > 0 {
-                try? await ContinuousClock().sleep(
-                    for: .nanoseconds(delay),
+            let clock = ContinuousClock()
+            let startInstant = clock.now
+            if firstDelay > 0 {
+                try? await clock.sleep(
+                    for: .nanoseconds(firstDelay),
                     tolerance: .nanoseconds(0)
                 )
             }
             guard !Task.isCancelled else { return }
             await self?.pollBridge(forceEmit: false)
+
+            if let followUpDelay = followUpDelayNanoseconds, followUpDelay > firstDelay {
+                guard let self, !Task.isCancelled else { return }
+                let stillPlaying = self.lock.withLock { self.state.latestSnapshot.status == .playing }
+                guard stillPlaying else { return }
+
+                let followUpDeadline = startInstant.advanced(by: .nanoseconds(followUpDelay))
+                if clock.now < followUpDeadline {
+                    try? await clock.sleep(
+                        until: followUpDeadline,
+                        tolerance: .nanoseconds(0)
+                    )
+                }
+                guard !Task.isCancelled else { return }
+                await self.pollBridge(forceEmit: false)
+            }
         }
 
         let taskToCancel: Task<Void, Never>? = lock.withLock {
@@ -625,16 +765,20 @@ public final class SpotifyPlaybackMonitor: @unchecked Sendable {
             return
         }
 
+        let lastTrack: Track? = lock.withLock {
+            state.latestSnapshot.isSpotifyRunning ? state.latestSnapshot.track : nil
+        }
+
         do {
-            let measured = try await bridge.fetchSnapshot()
+            let measured = try await bridge.fetchSnapshot(lastKnownTrack: lastTrack)
             guard !Task.isCancelled else { return }
 
-            mutateState(now: nowProvider()) { events in
-                guard state.sessionID == startSession else { return }
+            let shouldScheduleTrackStartFollowUp = mutateState(now: nowProvider()) { events -> Bool in
+                guard state.sessionID == startSession else { return false }
                 clearReportedErrorLocked(into: &events)
 
                 // Discard stale poll snapshot if a newer notification or termination occurred while polling.
-                guard state.stateGeneration == startGen else { return }
+                guard state.stateGeneration == startGen else { return false }
 
                 let previous = state.latestSnapshot
                 let trackChanged = previous.track?.id != measured.track?.id
@@ -659,6 +803,16 @@ public final class SpotifyPlaybackMonitor: @unchecked Sendable {
                     }
                     events.append(.snapshot(measured))
                 }
+
+                return trackChanged
+                    && previous.track != nil
+                    && measured.status == .playing
+                    && measured.position < 0.5
+                    && state.pendingConfirmTask == nil
+            }
+
+            if shouldScheduleTrackStartFollowUp, trackStartFollowUpConfirmDelayNanoseconds > 0 {
+                scheduleQuickConfirmation(delayNanoseconds: trackStartFollowUpConfirmDelayNanoseconds)
             }
         } catch SpotifyBridgeError.automationPermissionDenied {
             mutateState(now: nowProvider()) { events in

@@ -32,7 +32,7 @@ jobs:
         run: swift --version
 
       - name: Run unit tests
-        run: swift test
+        run: swift test -Xswiftc -warnings-as-errors
 
       - name: Check existing GitHub Release
         id: check_release
@@ -41,17 +41,6 @@ jobs:
         run: |
           set -euo pipefail
           if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
-            RELEASE_EXISTS=true
-          else
-            EXISTING_TAGS="$(gh release list --limit 30 --json tagName --jq '.[].tagName')"
-            if grep -Fqx -- "$GITHUB_REF_NAME" <<< "$EXISTING_TAGS"; then
-              RELEASE_EXISTS=true
-            else
-              RELEASE_EXISTS=false
-            fi
-          fi
-
-          if [[ "$RELEASE_EXISTS" == "true" ]]; then
             echo "GitHub Release ${GITHUB_REF_NAME} already exists; skipping DMG build and release publish to avoid clobbering assets."
             echo "exists=true" >> "$GITHUB_OUTPUT"
           else
@@ -63,6 +52,10 @@ jobs:
         run: |
           if [[ "$HAS_CODESIGN_IDENTITY" == "true" && "$HAS_SIGNING_CERT" != "true" ]]; then
             echo "Error: CODESIGN_IDENTITY is set but MACOS_CERTIFICATE_P12_BASE64 is missing" >&2
+            exit 1
+          fi
+          if [[ "$HAS_SIGNING_CERT" == "true" && "$HAS_CODESIGN_IDENTITY" != "true" ]]; then
+            echo "Error: MACOS_CERTIFICATE_P12_BASE64 is set but CODESIGN_IDENTITY is missing" >&2
             exit 1
           fi
 
@@ -110,11 +103,6 @@ jobs:
         run: |
           set -euo pipefail
           if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
-            echo "GitHub Release ${GITHUB_REF_NAME} already exists; skipping publish to avoid clobbering assets."
-            exit 0
-          fi
-          EXISTING_TAGS="$(gh release list --limit 30 --json tagName --jq '.[].tagName')"
-          if grep -Fqx -- "$GITHUB_REF_NAME" <<< "$EXISTING_TAGS"; then
             echo "GitHub Release ${GITHUB_REF_NAME} already exists; skipping publish to avoid clobbering assets."
             exit 0
           fi

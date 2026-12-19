@@ -252,7 +252,7 @@ public final class UpdateService: Sendable {
 
     private static let logger = Logger(subsystem: "com.lyrift.app", category: "UpdateService")
 
-    private let session: URLSession
+    internal let session: URLSession
     private let allowedDownloadHosts: Set<String>
 
     public init(
@@ -262,7 +262,9 @@ public final class UpdateService: Sendable {
         if let session {
             self.session = session
         } else {
-            let config = URLSessionConfiguration.default
+            let config = URLSessionConfiguration.ephemeral
+            config.urlCache = nil
+            config.requestCachePolicy = .reloadIgnoringLocalCacheData
             config.timeoutIntervalForRequest = 12
             config.timeoutIntervalForResource = 30
             self.session = URLSession(configuration: config)

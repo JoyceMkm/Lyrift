@@ -105,4 +105,12 @@ final class PlaybackPositionEstimatorTests: XCTestCase {
         XCTAssertEqual(early.currentLine?.text, "First")
         XCTAssertEqual(early.nextTransitionTime ?? 0, 20 - lead, accuracy: 0.0001)
     }
+
+    func testPlaybackClockAdvancesMonotonically() async throws {
+        let first = PlaybackClock.now()
+        try await Task.sleep(nanoseconds: 20_000_000)
+        let second = PlaybackClock.now()
+        XCTAssertGreaterThan(second.timeIntervalSince(first), 0.01)
+        XCTAssertLessThan(second.timeIntervalSince(first), 2.0)
+    }
 }

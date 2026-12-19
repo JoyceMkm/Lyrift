@@ -43,7 +43,7 @@ public final class UpdateInstaller: Sendable {
     private static let hashChunkSize = 256 * 1024 // 256 KB
     private static let logger = Logger(subsystem: "com.lyrift.app", category: "UpdateInstaller")
 
-    private let session: URLSession
+    internal let session: URLSession
     private let publicKeyBase64: String?
     private let allowedDownloadHosts: Set<String>
     private let swapLauncher: SwapLauncher?
@@ -70,7 +70,9 @@ public final class UpdateInstaller: Sendable {
         if let session {
             self.session = session
         } else {
-            let config = URLSessionConfiguration.default
+            let config = URLSessionConfiguration.ephemeral
+            config.urlCache = nil
+            config.requestCachePolicy = .reloadIgnoringLocalCacheData
             config.timeoutIntervalForRequest = 30
             config.timeoutIntervalForResource = 300
             self.session = URLSession(configuration: config)
