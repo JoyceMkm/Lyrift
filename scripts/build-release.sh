@@ -80,7 +80,7 @@ if [[ ${#NOTARY_ARGS[@]} -gt 0 ]]; then
     rm -f "$APP_ZIP"
 fi
 
-cp -R "$APP_BUNDLE" "$STAGING_DIR/"
+/usr/bin/ditto "$APP_BUNDLE" "$STAGING_DIR/${APP_NAME}.app"
 ln -s /Applications "$STAGING_DIR/Applications"
 
 rm -f "$DMG_PATH" "$SHA_PATH" "$SIG_PATH"

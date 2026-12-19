@@ -59,6 +59,7 @@ for lproj in "$ROOT_DIR"/Resources/*.lproj; do
 done
 chmod +x "$BUNDLE_DIR/Contents/MacOS/$APP_NAME"
 
+CLEAN_VERSION=""
 if [[ -n "$VERSION_INPUT" ]]; then
     CLEAN_VERSION="${VERSION_INPUT#v}"
     CLEAN_VERSION="${CLEAN_VERSION#V}"
@@ -68,6 +69,26 @@ if [[ -n "$VERSION_INPUT" ]]; then
     fi
     /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString $CLEAN_VERSION" "$BUNDLE_DIR/Contents/Info.plist"
     echo "Set CFBundleShortVersionString to $CLEAN_VERSION"
+fi
+
+RESOLVED_BUILD_NUMBER="${BUILD_NUMBER:-}"
+if [[ -z "$RESOLVED_BUILD_NUMBER" && -n "$CLEAN_VERSION" ]]; then
+    CORE_VERSION="${CLEAN_VERSION%%[-+]*}"
+    if [[ "$CORE_VERSION" =~ ^([0-9]+)(\.([0-9]+))?(\.([0-9]+))?$ ]]; then
+        MAJOR="${BASH_REMATCH[1]}"
+        MINOR="${BASH_REMATCH[3]:-0}"
+        PATCH="${BASH_REMATCH[5]:-0}"
+        # Use base-10 arithmetic (10#...) so leading zeros never parse as octal.
+        RESOLVED_BUILD_NUMBER="$(( 10#$MAJOR * 10000 + 10#$MINOR * 100 + 10#$PATCH ))"
+    fi
+fi
+if [[ -n "$RESOLVED_BUILD_NUMBER" ]]; then
+    if [[ ! "$RESOLVED_BUILD_NUMBER" =~ ^[0-9]+(\.[0-9]+){0,2}$ ]]; then
+        echo "Error: invalid BUILD_NUMBER '$RESOLVED_BUILD_NUMBER' (expected numeric CFBundleVersion such as 42 or 1.0.0)" >&2
+        exit 1
+    fi
+    /usr/libexec/PlistBuddy -c "Set :CFBundleVersion $RESOLVED_BUILD_NUMBER" "$BUNDLE_DIR/Contents/Info.plist"
+    echo "Set CFBundleVersion to $RESOLVED_BUILD_NUMBER"
 fi
 
 # Embed the Ed25519 update-signing public key so this build verifies future updates (fail-closed).
@@ -82,7 +103,11 @@ if [[ -n "$UPDATE_PUBLIC_KEY" ]]; then
         echo "Error: Ed25519 update public key must be Base64 of 32 raw bytes" >&2
         exit 1
     fi
-    /usr/libexec/PlistBuddy -c "Add :LyriftUpdatePublicKey string $UPDATE_PUBLIC_KEY" "$BUNDLE_DIR/Contents/Info.plist"
+    if /usr/libexec/PlistBuddy -c "Print :LyriftUpdatePublicKey" "$BUNDLE_DIR/Contents/Info.plist" >/dev/null 2>&1; then
+        /usr/libexec/PlistBuddy -c "Set :LyriftUpdatePublicKey $UPDATE_PUBLIC_KEY" "$BUNDLE_DIR/Contents/Info.plist"
+    else
+        /usr/libexec/PlistBuddy -c "Add :LyriftUpdatePublicKey string $UPDATE_PUBLIC_KEY" "$BUNDLE_DIR/Contents/Info.plist"
+    fi
     echo "Embedded Ed25519 update public key"
 else
     echo "Warning: no Ed25519 update public key; this build will not verify update signatures."

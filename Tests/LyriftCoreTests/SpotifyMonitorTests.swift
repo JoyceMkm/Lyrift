@@ -14,11 +14,17 @@ private final class MockSpotifyBridge: SpotifyBridgeProtocol, Sendable {
         var activeFetches: Int = 0
         var maxConcurrentFetches: Int = 0
         var controlCalls: [String] = []
+        var seekPositions: [TimeInterval] = []
+        var lastKnownTracksPassed: [Track?] = []
+        var invalidateCacheCount: Int = 0
+        var silentPermissionCheckCount: Int = 0
+        var silentPermissionResult: Bool? = nil
 
         var snapshotResult: Result<PlaybackSnapshot, Error> = .success(.idle)
         var playPauseError: Error?
         var nextTrackError: Error?
         var previousTrackError: Error?
+        var seekError: Error?
 
         var fetchGate: (@Sendable () async throws -> PlaybackSnapshot)?
         var onFetchEntered: (@Sendable (Int) -> Void)?
@@ -43,6 +49,26 @@ private final class MockSpotifyBridge: SpotifyBridgeProtocol, Sendable {
         stateLock.withLock { $0.controlCalls }
     }
 
+    var seekPositions: [TimeInterval] {
+        stateLock.withLock { $0.seekPositions }
+    }
+
+    var lastKnownTracksPassed: [Track?] {
+        stateLock.withLock { $0.lastKnownTracksPassed }
+    }
+
+    var invalidateCacheCount: Int {
+        stateLock.withLock { $0.invalidateCacheCount }
+    }
+
+    var silentPermissionCheckCount: Int {
+        stateLock.withLock { $0.silentPermissionCheckCount }
+    }
+
+    func setSilentPermissionResult(_ value: Bool?) {
+        stateLock.withLock { $0.silentPermissionResult = value }
+    }
+
     func setSnapshot(_ snapshot: PlaybackSnapshot) {
         stateLock.withLock {
             $0.snapshotResult = .success(snapshot)
@@ -65,11 +91,17 @@ private final class MockSpotifyBridge: SpotifyBridgeProtocol, Sendable {
         stateLock.withLock { $0.onFetchEntered = callback }
     }
 
-    func setControlErrors(playPause: Error? = nil, nextTrack: Error? = nil, previousTrack: Error? = nil) {
+    func setControlErrors(
+        playPause: Error? = nil,
+        nextTrack: Error? = nil,
+        previousTrack: Error? = nil,
+        seek: Error? = nil
+    ) {
         stateLock.withLock {
             $0.playPauseError = playPause
             $0.nextTrackError = nextTrack
             $0.previousTrackError = previousTrack
+            $0.seekError = seek
         }
     }
 
@@ -77,7 +109,22 @@ private final class MockSpotifyBridge: SpotifyBridgeProtocol, Sendable {
         stateLock.withLock { $0.running }
     }
 
+    func invalidateProcessCache() {
+        stateLock.withLock { $0.invalidateCacheCount += 1 }
+    }
+
+    func checkAutomationPermissionSilently() -> Bool? {
+        stateLock.withLock { state in
+            state.silentPermissionCheckCount += 1
+            return state.silentPermissionResult
+        }
+    }
+
     func fetchSnapshot() async throws -> PlaybackSnapshot {
+        try await fetchSnapshot(lastKnownTrack: nil)
+    }
+
+    func fetchSnapshot(lastKnownTrack: Track?) async throws -> PlaybackSnapshot {
         let (count, gate, result, onEnter) = stateLock.withLock { state -> (
             Int,
             (@Sendable () async throws -> PlaybackSnapshot)?,
@@ -85,6 +132,7 @@ private final class MockSpotifyBridge: SpotifyBridgeProtocol, Sendable {
             (@Sendable (Int) -> Void)?
         ) in
             state.fetchCount += 1
+            state.lastKnownTracksPassed.append(lastKnownTrack)
             state.activeFetches += 1
             if state.activeFetches > state.maxConcurrentFetches {
                 state.maxConcurrentFetches = state.activeFetches
@@ -127,16 +175,30 @@ private final class MockSpotifyBridge: SpotifyBridgeProtocol, Sendable {
         }
         if let err { throw err }
     }
+
+    func seek(to position: TimeInterval) async throws {
+        let err = stateLock.withLock { state -> Error? in
+            state.controlCalls.append("seek")
+            state.seekPositions.append(position)
+            return state.seekError
+        }
+        if let err { throw err }
+    }
 }
 
 private final class MockAppleEventClient: SpotifyAppleEventClient, Sendable {
     private struct State {
         var queriedProperties: [SpotifyAppleEventProperty] = []
         var sentCommands: [SpotifyAppleEventCommand] = []
+        var queriedPIDs: [pid_t] = []
+        var permissionCheckPIDs: [pid_t] = []
         var values: [SpotifyAppleEventProperty: Result<SpotifyAppleEventValue, Error>] = [:]
         /// One-shot results consumed before `values`, in order.
         var queuedResults: [SpotifyAppleEventProperty: [Result<SpotifyAppleEventValue, Error>]] = [:]
+        var stalePIDs: Set<pid_t> = []
         var commandError: Error?
+        var permissionStatus: OSStatus = OSStatus(noErr)
+        var queuedPermissionStatuses: [OSStatus] = []
     }
 
     private let lock = OSAllocatedUnfairLock(initialState: State())
@@ -149,10 +211,20 @@ private final class MockAppleEventClient: SpotifyAppleEventClient, Sendable {
         lock.withLock { $0.sentCommands }
     }
 
+    var queriedPIDs: [pid_t] {
+        lock.withLock { $0.queriedPIDs }
+    }
+
+    var permissionCheckPIDs: [pid_t] {
+        lock.withLock { $0.permissionCheckPIDs }
+    }
+
     func resetLog() {
         lock.withLock {
             $0.queriedProperties.removeAll()
             $0.sentCommands.removeAll()
+            $0.queriedPIDs.removeAll()
+            $0.permissionCheckPIDs.removeAll()
         }
     }
 
@@ -168,8 +240,23 @@ private final class MockAppleEventClient: SpotifyAppleEventClient, Sendable {
         lock.withLock { $0.queuedResults[property, default: []].append(contentsOf: results) }
     }
 
+    func setStalePIDs(_ pids: Set<pid_t>) {
+        lock.withLock { $0.stalePIDs = pids }
+    }
+
     func setCommandError(_ error: Error?) {
         lock.withLock { $0.commandError = error }
+    }
+
+    func setPermissionStatus(_ status: OSStatus) {
+        lock.withLock {
+            $0.permissionStatus = status
+            $0.queuedPermissionStatuses.removeAll()
+        }
+    }
+
+    func enqueuePermissionStatuses(_ statuses: [OSStatus]) {
+        lock.withLock { $0.queuedPermissionStatuses.append(contentsOf: statuses) }
     }
 
     func getProperty(
@@ -179,6 +266,10 @@ private final class MockAppleEventClient: SpotifyAppleEventClient, Sendable {
     ) throws -> SpotifyAppleEventValue {
         let result = lock.withLock { state -> Result<SpotifyAppleEventValue, Error> in
             state.queriedProperties.append(property)
+            state.queriedPIDs.append(targetPID)
+            if state.stalePIDs.contains(targetPID) {
+                return .failure(SpotifyBridgeError.notRunning)
+            }
             if var queued = state.queuedResults[property], !queued.isEmpty {
                 let next = queued.removeFirst()
                 state.queuedResults[property] = queued
@@ -196,9 +287,25 @@ private final class MockAppleEventClient: SpotifyAppleEventClient, Sendable {
     ) throws {
         let err = lock.withLock { state -> Error? in
             state.sentCommands.append(command)
+            if state.stalePIDs.contains(targetPID) {
+                return SpotifyBridgeError.notRunning
+            }
             return state.commandError
         }
         if let err { throw err }
+    }
+
+    func checkAutomationPermissionSilently(targetPID: pid_t) -> OSStatus {
+        lock.withLock { state in
+            state.permissionCheckPIDs.append(targetPID)
+            if state.stalePIDs.contains(targetPID) {
+                return OSStatus(procNotFound)
+            }
+            if !state.queuedPermissionStatuses.isEmpty {
+                return state.queuedPermissionStatuses.removeFirst()
+            }
+            return state.permissionStatus
+        }
     }
 }
 
@@ -1557,6 +1664,507 @@ final class SpotifyMonitorTests: XCTestCase {
             let compiled = script?.compileAndReturnError(&compileError) ?? false
             XCTAssertTrue(compiled, "AppleScript failed to compile: \(String(describing: compileError))")
         }
+    }
+
+    func testDidWakeAndScreensDidWakeImmediatelyResyncAndInvalidateProcessCache() async {
+        let bridge = MockSpotifyBridge()
+        let workspaceCenter = NotificationCenter()
+        let track = makeTrack(id: "spotify:track:wake", name: "Wake Song")
+        let anchor = PlaybackClock.now()
+        let initial = PlaybackSnapshot(status: .playing, track: track, position: 30.0, capturedAt: anchor, isSpotifyRunning: true)
+        bridge.setSnapshot(initial)
+
+        let monitor = makeFastMonitor(
+            bridge: bridge,
+            workspaceCenter: workspaceCenter,
+            pollIntervalNs: 5_000_000_000
+        )
+        let collector = EventCollector()
+        let consumer = collector.start(consuming: monitor.events())
+        defer {
+            monitor.stop()
+            consumer.cancel()
+        }
+
+        let gotInitial = await collector.waitUntil { events, _ in events.contains(.snapshot(initial)) }
+        XCTAssertTrue(gotInitial)
+
+        // Post-wake snapshot has tiny drift (< 0.025s), so it is ONLY emitted if wake forces an immediate resync.
+        let afterWake = PlaybackSnapshot(
+            status: .playing,
+            track: track,
+            position: 30.01,
+            capturedAt: anchor.addingTimeInterval(0.01),
+            isSpotifyRunning: true
+        )
+        bridge.setSnapshot(afterWake)
+
+        workspaceCenter.post(name: NSWorkspace.didWakeNotification, object: nil)
+
+        let gotAfterWake = await collector.waitUntil { events, _ in
+            events.contains(.snapshot(afterWake))
+        }
+        XCTAssertTrue(gotAfterWake, "NSWorkspace.didWakeNotification must force an immediate resync")
+        XCTAssertGreaterThanOrEqual(bridge.invalidateCacheCount, 1)
+
+        // Screen wake should also invalidate process cache and trigger an immediate resync.
+        let afterScreenWake = PlaybackSnapshot(
+            status: .playing,
+            track: track,
+            position: 30.02,
+            capturedAt: anchor.addingTimeInterval(0.02),
+            isSpotifyRunning: true
+        )
+        bridge.setSnapshot(afterScreenWake)
+        let invalidationsBeforeScreenWake = bridge.invalidateCacheCount
+
+        workspaceCenter.post(name: NSWorkspace.screensDidWakeNotification, object: nil)
+
+        let gotAfterScreenWake = await collector.waitUntil { events, _ in
+            events.contains(.snapshot(afterScreenWake))
+        }
+        XCTAssertTrue(gotAfterScreenWake, "NSWorkspace.screensDidWakeNotification must force an immediate resync")
+        XCTAssertGreaterThan(bridge.invalidateCacheCount, invalidationsBeforeScreenWake)
+    }
+
+    func testMonitorPassesLastKnownTrackForThreePropertyFastPathReuse() async {
+        let client = MockAppleEventClient()
+        let distCenter = NotificationCenter()
+        client.setValue(.playbackStatus(.paused), for: .playerState)
+        client.setValue(.string("spotify:track:initial"), for: .trackID)
+        client.setValue(.string("Initial Song"), for: .trackName)
+        client.setValue(.string("Initial Artist"), for: .trackArtist)
+        client.setValue(.string("Initial Album"), for: .trackAlbum)
+        client.setValue(.double(200_000), for: .trackDuration)
+        client.setValue(.double(10.0), for: .playerPosition)
+
+        let bridge = AppleEventSpotifyBridge(client: client, runningPIDProvider: { 4242 })
+        let schedule = SpotifyPlaybackMonitor.PollSchedule(intervalNanoseconds: 5_000_000_000)
+        let monitor = SpotifyPlaybackMonitor(
+            bridge: bridge,
+            distributedCenter: distCenter,
+            workspaceCenter: NotificationCenter(),
+            pollIntervals: .init(
+                permissionDenied: schedule,
+                notRunning: schedule,
+                playingActive: schedule,
+                playingBackground: schedule,
+                pausedOrStopped: schedule
+            ),
+            boostDuration: 6.0,
+            quickConfirmDelayNanoseconds: 15_000_000,
+            notificationConfirmDelayNanoseconds: 15_000_000,
+            trackStartFollowUpConfirmDelayNanoseconds: 0,
+            launchConfirmDelayNanoseconds: 15_000_000
+        )
+
+        let collector = EventCollector()
+        let consumer = collector.start(consuming: monitor.events())
+        defer {
+            monitor.stop()
+            consumer.cancel()
+        }
+
+        let gotInitial = await collector.waitUntil { events, _ in
+            events.contains { event in
+                if case let .snapshot(snap) = event { return snap.track?.id == "spotify:track:initial" }
+                return false
+            }
+        }
+        XCTAssertTrue(gotInitial)
+
+        // Reset AE log and switch Spotify to a brand-new track announced via DistributedNotification.
+        // Do NOT populate trackName/Artist/Album/Duration on client: the confirmation poll MUST reuse
+        // the monitor's lastKnownTrack hint via the 3-property fast path!
+        client.resetLog()
+        client.setValue(.playbackStatus(.playing), for: .playerState)
+        client.setValue(.string("spotify:track:fastpath"), for: .trackID)
+        client.setValue(.missing, for: .trackName)
+        client.setValue(.missing, for: .trackArtist)
+        client.setValue(.missing, for: .trackAlbum)
+        client.setValue(.missing, for: .trackDuration)
+        client.setValue(.double(2.6), for: .playerPosition)
+
+        distCenter.post(
+            name: SpotifyPlaybackMonitor.playbackStateNotification,
+            object: nil,
+            userInfo: [
+                "Player State": "Playing",
+                "Track ID": "spotify:track:fastpath",
+                "Name": "Fast Path Song",
+                "Artist": "Fast Path Artist",
+                "Album": "Fast Path Album",
+                "Duration": NSNumber(value: 185_000),
+                "Playback Position": NSNumber(value: 2.0)
+            ]
+        )
+
+        let gotConfirmed = await collector.waitUntil { events, _ in
+            events.contains { event in
+                if case let .snapshot(snap) = event {
+                    return snap.track?.id == "spotify:track:fastpath" && snap.position >= 2.5
+                }
+                return false
+            }
+        }
+        XCTAssertTrue(gotConfirmed, "Confirmation poll must emit corrected position using lastKnownTrack fast path")
+        XCTAssertEqual(
+            client.queriedProperties,
+            [.playerState, .trackID, .playerPosition],
+            "Monitor must pass lastKnownTrack so confirmation polls send only 3 Apple Events instead of 7"
+        )
+        let confirmedSnap = collector.events.compactMap { event -> PlaybackSnapshot? in
+            if case let .snapshot(snap) = event, snap.track?.id == "spotify:track:fastpath", snap.position >= 2.5 {
+                return snap
+            }
+            return nil
+        }.first
+        XCTAssertEqual(confirmedSnap?.track?.name, "Fast Path Song")
+        XCTAssertEqual(confirmedSnap?.track?.artist, "Fast Path Artist")
+    }
+
+    func testDualTrackStartConfirmationReanchorsAfterInitialStall() async {
+        let bridge = MockSpotifyBridge()
+        let distCenter = NotificationCenter()
+        let oldTrack = makeTrack(id: "spotify:track:old", name: "Old")
+        let initial = PlaybackSnapshot(status: .playing, track: oldTrack, position: 150.0, isSpotifyRunning: true)
+        bridge.setSnapshot(initial)
+
+        let newTrack = makeTrack(id: "spotify:track:newstart", name: "New Start")
+        let stalledSnap = PlaybackSnapshot(status: .playing, track: newTrack, position: 0.0, isSpotifyRunning: true)
+        let settledSnap = PlaybackSnapshot(status: .playing, track: newTrack, position: 0.72, isSpotifyRunning: true)
+
+        let schedule = SpotifyPlaybackMonitor.PollSchedule(intervalNanoseconds: 5_000_000_000)
+        let monitor = SpotifyPlaybackMonitor(
+            bridge: bridge,
+            distributedCenter: distCenter,
+            workspaceCenter: NotificationCenter(),
+            pollIntervals: .init(
+                permissionDenied: schedule,
+                notRunning: schedule,
+                playingActive: schedule,
+                playingBackground: schedule,
+                pausedOrStopped: schedule
+            ),
+            boostDuration: 6.0,
+            quickConfirmDelayNanoseconds: 20_000_000,
+            notificationConfirmDelayNanoseconds: 20_000_000,
+            trackStartFollowUpConfirmDelayNanoseconds: 80_000_000,
+            launchConfirmDelayNanoseconds: 20_000_000
+        )
+
+        let collector = EventCollector()
+        let consumer = collector.start(consuming: monitor.events())
+        defer {
+            monitor.stop()
+            consumer.cancel()
+        }
+
+        let gotInitial = await collector.waitUntil { events, _ in events.contains(.snapshot(initial)) }
+        XCTAssertTrue(gotInitial)
+
+        let confirmCounter = OSAllocatedUnfairLock(initialState: 0)
+        bridge.setFetchHandler {
+            let call = confirmCounter.withLock { c -> Int in
+                c += 1
+                return c
+            }
+            return call == 1 ? stalledSnap : settledSnap
+        }
+
+        // New track starts at position 0.0 (< 0.5) while playing -> triggers 1st confirm AND 2nd follow-up confirm.
+        distCenter.post(
+            name: SpotifyPlaybackMonitor.playbackStateNotification,
+            object: nil,
+            userInfo: [
+                "Player State": "Playing",
+                "Track ID": newTrack.id,
+                "Name": newTrack.name,
+                "Artist": newTrack.artist,
+                "Album": newTrack.album,
+                "Duration": NSNumber(value: 200_000),
+                "Playback Position": NSNumber(value: 0.0)
+            ]
+        )
+
+        let gotSettled = await collector.waitUntil(timeoutSeconds: 2.0) { events, _ in
+            events.contains(.snapshot(settledSnap))
+        }
+        XCTAssertTrue(gotSettled, "Dual track-start confirmation must fire a second poll to re-anchor past Spotify's initial stall")
+        XCTAssertGreaterThanOrEqual(confirmCounter.withLock { $0 }, 2)
+    }
+
+    func testBridgeTransientMissingPositionAndMetadataThrowWithoutSnappingOrStopping() async throws {
+        let client = MockAppleEventClient()
+        client.setValue(.playbackStatus(.playing), for: .playerState)
+        client.setValue(.string("spotify:track:resilient"), for: .trackID)
+        client.setValue(.string("Resilient Song"), for: .trackName)
+        client.setValue(.string("Artist"), for: .trackArtist)
+        client.setValue(.string("Album"), for: .trackAlbum)
+        client.setValue(.double(210_000), for: .trackDuration)
+        client.setValue(.double(55.0), for: .playerPosition)
+
+        let t0 = Date(timeIntervalSinceReferenceDate: 50_000)
+        let clock = ScriptedClock([t0])
+        let bridge = AppleEventSpotifyBridge(client: client, runningPIDProvider: { 101 }, clock: clock.next)
+
+        // Establish valid cached track first.
+        let valid = try await bridge.fetchSnapshot()
+        XCTAssertEqual(valid.position, 55.0, accuracy: 0.001)
+
+        // 1. Transient .missing on playerPosition in fast path must throw (NEVER snap to 0:00).
+        client.setValue(.missing, for: .playerPosition)
+        do {
+            _ = try await bridge.fetchSnapshot()
+            XCTFail("Expected transient error when playerPosition is .missing while playing")
+        } catch let error as SpotifyBridgeError {
+            guard case .scriptExecutionFailed = error else {
+                return XCTFail("Expected scriptExecutionFailed, got \(error)")
+            }
+        }
+
+        // 2. Transient .missing on playerPosition in full path while paused must also throw.
+        client.setValue(.playbackStatus(.paused), for: .playerState)
+        client.setValue(.string("spotify:track:pausednew"), for: .trackID)
+        client.setValue(.string("Paused New"), for: .trackName)
+        client.setValue(.missing, for: .playerPosition)
+        do {
+            _ = try await bridge.fetchSnapshot()
+            XCTFail("Expected transient error when playerPosition is .missing while paused")
+        } catch let error as SpotifyBridgeError {
+            guard case .scriptExecutionFailed = error else {
+                return XCTFail("Expected scriptExecutionFailed, got \(error)")
+            }
+        }
+
+        // 3. Transient .missing on BOTH trackID and trackName while playing must throw (NOT emit bogus .stopped!).
+        client.setValue(.playbackStatus(.playing), for: .playerState)
+        client.setValue(.missing, for: .trackID)
+        client.setValue(.missing, for: .trackName)
+        client.setValue(.double(60.0), for: .playerPosition)
+        do {
+            _ = try await bridge.fetchSnapshot()
+            XCTFail("Expected transient error when trackID and trackName are both missing while playing")
+        } catch let error as SpotifyBridgeError {
+            guard case .scriptExecutionFailed = error else {
+                return XCTFail("Expected scriptExecutionFailed, got \(error)")
+            }
+        }
+
+        // Verify cached track was preserved across transient errors: recovering trackID uses 3-AE fast path!
+        client.resetLog()
+        client.setValue(.string("spotify:track:resilient"), for: .trackID)
+        client.setValue(.double(61.0), for: .playerPosition)
+        let recovered = try await bridge.fetchSnapshot()
+        XCTAssertEqual(recovered.track?.id, "spotify:track:resilient")
+        XCTAssertEqual(recovered.position, 61.0, accuracy: 0.001)
+        XCTAssertEqual(client.queriedProperties, [.playerState, .trackID, .playerPosition])
+
+        // 4. Genuine .stopped snapshot must stamp clock() rather than wall-clock Date().
+        client.setValue(.playbackStatus(.stopped), for: .playerState)
+        let stopped = try await bridge.fetchSnapshot()
+        XCTAssertEqual(stopped.status, .stopped)
+        XCTAssertEqual(stopped.capturedAt, t0, ".stopped snapshot must use bridge monotonic clock()")
+    }
+
+    func testBridgeCachesRunningPIDAndRecoversOnStalePID() async throws {
+        let client = MockAppleEventClient()
+        client.setValue(.playbackStatus(.playing), for: .playerState)
+        client.setValue(.string("spotify:track:pid"), for: .trackID)
+        client.setValue(.string("PID Track"), for: .trackName)
+        client.setValue(.string("Artist"), for: .trackArtist)
+        client.setValue(.string("Album"), for: .trackAlbum)
+        client.setValue(.double(180_000), for: .trackDuration)
+        client.setValue(.double(12.0), for: .playerPosition)
+
+        let pidState = OSAllocatedUnfairLock(initialState: (pid: Optional<pid_t>(100), lookups: 0))
+        let bridge = AppleEventSpotifyBridge(
+            client: client,
+            runningPIDProvider: {
+                pidState.withLock { state in
+                    state.lookups += 1
+                    return state.pid
+                }
+            }
+        )
+
+        // Multiple running checks + polls should only perform 1 LaunchServices PID lookup total.
+        XCTAssertTrue(bridge.isSpotifyRunning())
+        _ = try await bridge.fetchSnapshot()
+        XCTAssertTrue(bridge.isSpotifyRunning())
+        _ = try await bridge.fetchSnapshot()
+        XCTAssertEqual(pidState.withLock { $0.lookups }, 1, "Cached PID must eliminate redundant PID lookups across polls")
+
+        // Simulate Spotify relaunch with new PID (200) while old PID (100) returns procNotFound (-600).
+        client.setStalePIDs([100])
+        pidState.withLock { $0.pid = 200 }
+        let afterRelaunch = try await bridge.fetchSnapshot()
+        XCTAssertEqual(afterRelaunch.track?.id, "spotify:track:pid")
+        XCTAssertEqual(pidState.withLock { $0.lookups }, 2, "Stale PID must invalidate cache and refresh once")
+        XCTAssertEqual(client.queriedPIDs.last, 200)
+
+        // Explicit invalidation forces the next lookup to re-query runningPIDProvider.
+        bridge.invalidateProcessCache()
+        XCTAssertTrue(bridge.isSpotifyRunning())
+        XCTAssertEqual(pidState.withLock { $0.lookups }, 3)
+    }
+
+    func testSilentTCCPermissionCheckAndMonitorAutoRecovery() async {
+        // 1. Bridge unit verification for AEDeterminePermissionToAutomateTarget status mapping.
+        let client = MockAppleEventClient()
+        let pidBox = OSAllocatedUnfairLock<pid_t?>(initialState: 500)
+        let aeBridge = AppleEventSpotifyBridge(client: client, runningPIDProvider: { pidBox.withLock { $0 } })
+
+        client.setPermissionStatus(OSStatus(noErr))
+        XCTAssertEqual(aeBridge.checkAutomationPermissionSilently(), true)
+
+        client.setPermissionStatus(OSStatus(errAEEventNotPermitted))
+        XCTAssertEqual(aeBridge.checkAutomationPermissionSilently(), false)
+
+        client.setPermissionStatus(OSStatus(errAEEventWouldRequireUserConsent))
+        XCTAssertNil(aeBridge.checkAutomationPermissionSilently())
+
+        client.setPermissionStatus(OSStatus(procNotFound))
+        XCTAssertNil(aeBridge.checkAutomationPermissionSilently())
+
+        pidBox.withLock { $0 = nil }
+        XCTAssertNil(aeBridge.checkAutomationPermissionSilently())
+
+        // 2. Monitor auto-recovery while permissionDenied without calling refreshNow() or wasting polls.
+        let mockBridge = MockSpotifyBridge()
+        mockBridge.setFetchError(SpotifyBridgeError.automationPermissionDenied)
+        mockBridge.setSilentPermissionResult(false)
+
+        let monitor = makeFastMonitor(bridge: mockBridge, pollIntervalNs: 20_000_000)
+        let collector = EventCollector()
+        let consumer = collector.start(consuming: monitor.events())
+        defer {
+            monitor.stop()
+            consumer.cancel()
+        }
+
+        let gotDenied = await collector.waitUntil { events, _ in events.contains(.permissionDenied) }
+        XCTAssertTrue(gotDenied)
+
+        let fetchCountWhenDenied = mockBridge.fetchCount
+        let checkedSilentlyWhileDenied = await waitForCondition {
+            mockBridge.silentPermissionCheckCount >= 2
+        }
+        XCTAssertTrue(checkedSilentlyWhileDenied, "Permission-denied loop should perform silent TCC checks")
+        XCTAssertEqual(
+            mockBridge.fetchCount,
+            fetchCountWhenDenied,
+            "While silent permission check returns false/nil, monitor must NOT execute fetchSnapshot polls"
+        )
+
+        // User grants Automation permission in System Settings -> silent check flips to true -> auto-recovers!
+        let restoredSnap = PlaybackSnapshot(
+            status: .playing,
+            track: makeTrack(id: "spotify:track:autorecovered", name: "Auto Recovered"),
+            position: 14.0,
+            isSpotifyRunning: true
+        )
+        mockBridge.setSnapshot(restoredSnap)
+        mockBridge.setSilentPermissionResult(true)
+
+        let gotAutoRecovered = await collector.waitUntil(timeoutSeconds: 2.0) { events, _ in
+            events.contains(.permissionRestored) && events.contains(.snapshot(restoredSnap))
+        }
+        XCTAssertTrue(gotAutoRecovered, "Monitor must auto-recover without refreshNow() once silent TCC check returns true")
+
+        let restoredIdx = collector.events.firstIndex(of: .permissionRestored)
+        let snapIdx = collector.events.firstIndex(of: .snapshot(restoredSnap))
+        XCTAssertNotNil(restoredIdx)
+        XCTAssertNotNil(snapIdx)
+        if let restoredIdx, let snapIdx {
+            XCTAssertLessThan(restoredIdx, snapIdx)
+        }
+    }
+
+    func testSeekAppleEventDescriptorBridgeAndMonitor() async throws {
+        // 1. Verify raw core/setd Apple Event descriptor targeting property 'pPos' with double payload.
+        let event = LiveSpotifyAppleEventClient.makeSetPlayerPositionEvent(position: 42.5, targetPID: 777)
+        XCTAssertEqual(event.eventClass, AEEventClass(kAECoreSuite))
+        XCTAssertEqual(event.eventID, AEEventID(kAESetData))
+
+        let directObj = try XCTUnwrap(event.paramDescriptor(forKeyword: AEKeyword(keyDirectObject)))
+        XCTAssertEqual(directObj.descriptorType, DescType(typeObjectSpecifier))
+        let record = try XCTUnwrap(directObj.coerce(toDescriptorType: DescType(typeAERecord)))
+        XCTAssertEqual(record.paramDescriptor(forKeyword: AEKeyword(keyAEDesiredClass))?.typeCodeValue, OSType(cProperty))
+        XCTAssertEqual(record.paramDescriptor(forKeyword: AEKeyword(keyAEKeyForm))?.enumCodeValue, OSType(formPropertyID))
+        XCTAssertEqual(
+            record.paramDescriptor(forKeyword: AEKeyword(keyAEKeyData))?.typeCodeValue,
+            LiveSpotifyAppleEventClient.propPlayerPosition
+        )
+        let dataParam = try XCTUnwrap(event.paramDescriptor(forKeyword: AEKeyword(keyAEData)))
+        XCTAssertEqual(dataParam.doubleValue, 42.5, accuracy: 0.0001)
+
+        // Negative and non-finite positions clamp cleanly to 0.
+        let clampedNeg = LiveSpotifyAppleEventClient.makeSetPlayerPositionEvent(position: -12.0, targetPID: 777)
+        XCTAssertEqual(clampedNeg.paramDescriptor(forKeyword: AEKeyword(keyAEData))?.doubleValue ?? -1, 0.0, accuracy: 0.0001)
+        let clampedNaN = LiveSpotifyAppleEventClient.makeSetPlayerPositionEvent(position: .nan, targetPID: 777)
+        XCTAssertEqual(clampedNaN.paramDescriptor(forKeyword: AEKeyword(keyAEData))?.doubleValue ?? -1, 0.0, accuracy: 0.0001)
+
+        // 2. Verify AppleEventSpotifyBridge.seek(to:) dispatches setPlayerPosition and respects notRunning guard.
+        let client = MockAppleEventClient()
+        let running = OSAllocatedUnfairLock(initialState: false)
+        let aeBridge = AppleEventSpotifyBridge(
+            client: client,
+            runningPIDProvider: { running.withLock { $0 ? 888 : nil } }
+        )
+        do {
+            try await aeBridge.seek(to: 15.0)
+            XCTFail("Expected .notRunning when Spotify is not running")
+        } catch let error as SpotifyBridgeError {
+            XCTAssertEqual(error, .notRunning)
+        }
+        XCTAssertTrue(client.sentCommands.isEmpty)
+
+        running.withLock { $0 = true }
+        try await aeBridge.seek(to: 63.25)
+        try await aeBridge.seek(to: -5.0)
+        XCTAssertEqual(client.sentCommands, [.setPlayerPosition(63.25), .setPlayerPosition(0.0)])
+
+        // 3. Verify SpotifyPlaybackMonitor.seek(to:) propagates errors and triggers quick confirmation on success.
+        let mockBridge = MockSpotifyBridge()
+        let track = makeTrack(id: "spotify:track:seek", name: "Seek Song")
+        let initial = PlaybackSnapshot(status: .playing, track: track, position: 10.0, isSpotifyRunning: true)
+        mockBridge.setSnapshot(initial)
+
+        let monitor = makeFastMonitor(bridge: mockBridge, pollIntervalNs: 5_000_000_000, confirmDelayNs: 15_000_000)
+        let collector = EventCollector()
+        let consumer = collector.start(consuming: monitor.events())
+        defer {
+            monitor.stop()
+            consumer.cancel()
+        }
+
+        let gotInitial = await collector.waitUntil { events, _ in events.contains(.snapshot(initial)) }
+        XCTAssertTrue(gotInitial)
+
+        // Seek permission denied -> emits .permissionDenied and rethrows.
+        mockBridge.setControlErrors(seek: SpotifyBridgeError.automationPermissionDenied)
+        do {
+            try await monitor.seek(to: 50.0)
+            XCTFail("Expected automationPermissionDenied")
+        } catch let error as SpotifyBridgeError {
+            XCTAssertEqual(error, .automationPermissionDenied)
+        }
+        let gotDenied = await collector.waitUntil { events, _ in events.contains(.permissionDenied) }
+        XCTAssertTrue(gotDenied)
+
+        // Seek succeeds -> restores permission, clamps negative to 0 if needed, and triggers quick confirmation.
+        mockBridge.setControlErrors()
+        let afterSeek = PlaybackSnapshot(status: .playing, track: track, position: 88.0, isSpotifyRunning: true)
+        mockBridge.setSnapshot(afterSeek)
+
+        try await monitor.seek(to: 88.0)
+        XCTAssertEqual(mockBridge.seekPositions, [50.0, 88.0])
+
+        let gotConfirmedSeek = await collector.waitUntil { events, _ in
+            events.contains(.permissionRestored) && events.contains(.snapshot(afterSeek))
+        }
+        XCTAssertTrue(gotConfirmedSeek, "Successful seek must restore permission and emit quick confirmation snapshot")
     }
 
     // MARK: - Helper

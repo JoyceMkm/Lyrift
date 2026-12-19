@@ -7,9 +7,29 @@ import OSLog
 public protocol SpotifyBridgeProtocol: Sendable {
     func isSpotifyRunning() -> Bool
     func fetchSnapshot() async throws -> PlaybackSnapshot
+    func fetchSnapshot(lastKnownTrack: Track?) async throws -> PlaybackSnapshot
     func playPause() async throws
     func nextTrack() async throws
     func previousTrack() async throws
+    func seek(to position: TimeInterval) async throws
+    func checkAutomationPermissionSilently() -> Bool?
+    func invalidateProcessCache()
+}
+
+public extension SpotifyBridgeProtocol {
+    func fetchSnapshot(lastKnownTrack: Track?) async throws -> PlaybackSnapshot {
+        try await fetchSnapshot()
+    }
+
+    func seek(to position: TimeInterval) async throws {
+        throw SpotifyBridgeError.scriptExecutionFailed("Seeking is not supported by this Spotify bridge")
+    }
+
+    func checkAutomationPermissionSilently() -> Bool? {
+        nil
+    }
+
+    func invalidateProcessCache() {}
 }
 
 enum SpotifyAppleEventProperty: Equatable, Sendable {
@@ -26,6 +46,7 @@ enum SpotifyAppleEventCommand: Equatable, Sendable {
     case playPause
     case nextTrack
     case previousTrack
+    case setPlayerPosition(TimeInterval)
 }
 
 enum SpotifyAppleEventValue: Equatable, Sendable {
@@ -47,6 +68,8 @@ protocol SpotifyAppleEventClient: Sendable {
         targetPID: pid_t,
         timeout: TimeInterval
     ) throws
+
+    func checkAutomationPermissionSilently(targetPID: pid_t) -> OSStatus
 }
 
 /// Native macOS bridge to the Spotify desktop app.
@@ -83,6 +106,7 @@ public final class AppleEventSpotifyBridge: SpotifyBridgeProtocol, Sendable {
     private let runningPIDProvider: @Sendable () -> pid_t?
     private let clock: @Sendable () -> Date
     private let timeout: TimeInterval
+    private let cachedPIDLock = OSAllocatedUnfairLock<pid_t?>(initialState: nil)
     private let cachedTrackLock = OSAllocatedUnfairLock<Track?>(initialState: nil)
 
     enum ScriptKind: Hashable, CaseIterable {
@@ -91,6 +115,7 @@ public final class AppleEventSpotifyBridge: SpotifyBridgeProtocol, Sendable {
         case playPause
         case nextTrack
         case previousTrack
+        case seek
 
         var source: String {
             switch self {
@@ -179,6 +204,12 @@ public final class AppleEventSpotifyBridge: SpotifyBridgeProtocol, Sendable {
                     tell application "Spotify" to previous track
                 end timeout
                 """
+            case .seek:
+                return """
+                with timeout of 2 seconds
+                    tell application "Spotify" to set player position to 0
+                end timeout
+                """
             }
         }
     }
@@ -208,7 +239,29 @@ public final class AppleEventSpotifyBridge: SpotifyBridgeProtocol, Sendable {
     }
 
     public func isSpotifyRunning() -> Bool {
-        runningPIDProvider() != nil
+        resolveRunningPID() != nil
+    }
+
+    public func invalidateProcessCache() {
+        cachedPIDLock.withLock { $0 = nil }
+        cachedTrackLock.withLock { $0 = nil }
+    }
+
+    public func checkAutomationPermissionSilently() -> Bool? {
+        guard let pid = resolveRunningPID() else {
+            return nil
+        }
+        let status = client.checkAutomationPermissionSilently(targetPID: pid)
+        if status == OSStatus(procNotFound) || status == OSStatus(connectionInvalid) {
+            invalidateProcessCache()
+            if let refreshedPID = runningPIDProvider(), refreshedPID != pid {
+                cachedPIDLock.withLock { $0 = refreshedPID }
+                let retryStatus = client.checkAutomationPermissionSilently(targetPID: refreshedPID)
+                return Self.mapPermissionStatus(retryStatus)
+            }
+            return nil
+        }
+        return Self.mapPermissionStatus(status)
     }
 
     public func fetchSnapshot() async throws -> PlaybackSnapshot {
@@ -223,92 +276,82 @@ public final class AppleEventSpotifyBridge: SpotifyBridgeProtocol, Sendable {
     /// - Only fetches `{name, artist, album, duration}` when the track ID changed or is empty.
     ///   Never fetches `artwork url`.
     public func fetchSnapshot(lastKnownTrack: Track?) async throws -> PlaybackSnapshot {
-        guard isSpotifyRunning() else {
+        guard resolveRunningPID() != nil else {
             cachedTrackLock.withLock { $0 = nil }
             return .idle
         }
 
         return try await runOnQueue(operationName: "fetchSnapshot") { [self] in
-            guard let pid = runningPIDProvider() else {
-                cachedTrackLock.withLock { $0 = nil }
-                throw SpotifyBridgeError.notRunning
-            }
+            try withResolvedPID { pid in
+                let stateValue = try client.getProperty(.playerState, targetPID: pid, timeout: timeout)
+                let status: PlaybackStatus
+                if case let .playbackStatus(resolved) = stateValue {
+                    status = resolved
+                } else {
+                    status = .stopped
+                }
 
-            let stateValue = try client.getProperty(.playerState, targetPID: pid, timeout: timeout)
-            let status: PlaybackStatus
-            if case let .playbackStatus(resolved) = stateValue {
-                status = resolved
-            } else {
-                status = .stopped
-            }
+                if status == .stopped {
+                    cachedTrackLock.withLock { $0 = nil }
+                    return PlaybackSnapshot(
+                        status: .stopped,
+                        track: nil,
+                        position: 0,
+                        capturedAt: clock(),
+                        isSpotifyRunning: true
+                    )
+                }
 
-            if status == .stopped {
-                cachedTrackLock.withLock { $0 = nil }
-                return PlaybackSnapshot(
-                    status: .stopped,
-                    track: nil,
-                    position: 0,
-                    capturedAt: Date(),
-                    isSpotifyRunning: true
-                )
-            }
+                let trackID = stringValue(from: try client.getProperty(.trackID, targetPID: pid, timeout: timeout))
 
-            let trackID = stringValue(from: try client.getProperty(.trackID, targetPID: pid, timeout: timeout))
+                // Fast path: reuse cached metadata when current track ID matches a known non-empty track ID.
+                if !trackID.isEmpty, let reusableTrack = resolveReusableTrack(for: trackID, hint: lastKnownTrack) {
+                    let sample = try samplePosition(pid: pid)
+                    return PlaybackSnapshot(
+                        status: status,
+                        track: reusableTrack,
+                        position: sample.position,
+                        capturedAt: sample.capturedAt,
+                        isSpotifyRunning: true,
+                        positionUncertainty: sample.uncertainty
+                    )
+                }
 
-            // Fast path: reuse cached metadata when current track ID matches a known non-empty track ID.
-            if !trackID.isEmpty, let reusableTrack = resolveReusableTrack(for: trackID, hint: lastKnownTrack) {
+                // Full path: track changed or track ID is empty — fetch core metadata.
+                let name = stringValue(from: try client.getProperty(.trackName, targetPID: pid, timeout: timeout))
+                if name.isEmpty && trackID.isEmpty {
+                    throw SpotifyBridgeError.scriptExecutionFailed("Spotify track metadata is temporarily unavailable")
+                }
+
+                let artist = stringValue(from: try client.getProperty(.trackArtist, targetPID: pid, timeout: timeout))
+                let album = stringValue(from: try client.getProperty(.trackAlbum, targetPID: pid, timeout: timeout))
+                let rawDuration = doubleValue(from: try client.getProperty(.trackDuration, targetPID: pid, timeout: timeout))
+
                 let sample = try samplePosition(pid: pid)
+                let position = sample.position
+                let durationSeconds = Self.normalizeDuration(rawDuration, position: position)
+
+                let track = Track(
+                    id: trackID,
+                    name: name,
+                    artist: artist,
+                    album: album,
+                    duration: durationSeconds
+                )
+
+                cachedTrackLock.withLock { cached in
+                    cached = trackID.isEmpty ? nil : track
+                }
+
                 return PlaybackSnapshot(
                     status: status,
-                    track: reusableTrack,
-                    position: sample.position,
+                    track: track,
+                    position: position,
                     capturedAt: sample.capturedAt,
                     isSpotifyRunning: true,
                     positionUncertainty: sample.uncertainty
                 )
             }
-
-            // Full path: track changed or track ID is empty — fetch core metadata.
-            let name = stringValue(from: try client.getProperty(.trackName, targetPID: pid, timeout: timeout))
-            let artist = stringValue(from: try client.getProperty(.trackArtist, targetPID: pid, timeout: timeout))
-            let album = stringValue(from: try client.getProperty(.trackAlbum, targetPID: pid, timeout: timeout))
-            let rawDuration = doubleValue(from: try client.getProperty(.trackDuration, targetPID: pid, timeout: timeout))
-
-            if name.isEmpty && trackID.isEmpty {
-                cachedTrackLock.withLock { $0 = nil }
-                return PlaybackSnapshot(
-                    status: .stopped,
-                    track: nil,
-                    position: 0,
-                    capturedAt: Date(),
-                    isSpotifyRunning: true
-                )
-            }
-
-            let sample = try samplePosition(pid: pid)
-            let position = sample.position
-            let durationSeconds = Self.normalizeDuration(rawDuration, position: position)
-
-            let track = Track(
-                id: trackID,
-                name: name,
-                artist: artist,
-                album: album,
-                duration: durationSeconds
-            )
-
-            cachedTrackLock.withLock { cached in
-                cached = trackID.isEmpty ? nil : track
-            }
-
-            return PlaybackSnapshot(
-                status: status,
-                track: track,
-                position: position,
-                capturedAt: sample.capturedAt,
-                isSpotifyRunning: true,
-                positionUncertainty: sample.uncertainty
-            )
         }
     }
 
@@ -339,10 +382,13 @@ public final class AppleEventSpotifyBridge: SpotifyBridgeProtocol, Sendable {
 
     private func readPosition(pid: pid_t) throws -> PositionSample {
         let sentAt = clock()
-        let raw = doubleValue(from: try client.getProperty(.playerPosition, targetPID: pid, timeout: timeout))
+        let value = try client.getProperty(.playerPosition, targetPID: pid, timeout: timeout)
         let roundTrip = max(0, clock().timeIntervalSince(sentAt))
+        guard case let .double(raw) = value, raw.isFinite else {
+            throw SpotifyBridgeError.scriptExecutionFailed("Spotify player position is temporarily unavailable")
+        }
         return PositionSample(
-            position: raw.isFinite ? max(0, raw) : 0,
+            position: max(0, raw),
             capturedAt: sentAt.addingTimeInterval(roundTrip / 2),
             uncertainty: roundTrip / 2
         )
@@ -360,13 +406,59 @@ public final class AppleEventSpotifyBridge: SpotifyBridgeProtocol, Sendable {
         try await sendControlCommand(.previousTrack)
     }
 
+    public func seek(to position: TimeInterval) async throws {
+        let clamped = position.isFinite ? max(0, position) : 0
+        try await sendControlCommand(.setPlayerPosition(clamped))
+    }
+
     private func sendControlCommand(_ command: SpotifyAppleEventCommand) async throws {
-        guard isSpotifyRunning() else { throw SpotifyBridgeError.notRunning }
+        guard resolveRunningPID() != nil else { throw SpotifyBridgeError.notRunning }
         try await runOnQueue(operationName: String(describing: command)) { [self] in
-            guard let pid = runningPIDProvider() else {
+            try withResolvedPID { pid in
+                try client.sendCommand(command, targetPID: pid, timeout: timeout)
+            }
+        }
+    }
+
+    private func resolveRunningPID() -> pid_t? {
+        if let cached = cachedPIDLock.withLock({ $0 }) {
+            return cached
+        }
+        guard let livePID = runningPIDProvider() else {
+            return nil
+        }
+        cachedPIDLock.withLock { $0 = livePID }
+        return livePID
+    }
+
+    private func withResolvedPID<T>(_ body: (pid_t) throws -> T) throws -> T {
+        let (pid, usedCache): (pid_t, Bool)
+        if let cached = cachedPIDLock.withLock({ $0 }) {
+            pid = cached
+            usedCache = true
+        } else if let livePID = runningPIDProvider() {
+            cachedPIDLock.withLock { $0 = livePID }
+            pid = livePID
+            usedCache = false
+        } else {
+            cachedTrackLock.withLock { $0 = nil }
+            throw SpotifyBridgeError.notRunning
+        }
+
+        do {
+            return try body(pid)
+        } catch SpotifyBridgeError.notRunning {
+            invalidateProcessCache()
+            guard usedCache, let refreshedPID = runningPIDProvider(), refreshedPID != pid else {
                 throw SpotifyBridgeError.notRunning
             }
-            try client.sendCommand(command, targetPID: pid, timeout: timeout)
+            cachedPIDLock.withLock { $0 = refreshedPID }
+            do {
+                return try body(refreshedPID)
+            } catch SpotifyBridgeError.notRunning {
+                invalidateProcessCache()
+                throw SpotifyBridgeError.notRunning
+            }
         }
     }
 
@@ -435,6 +527,17 @@ public final class AppleEventSpotifyBridge: SpotifyBridgeProtocol, Sendable {
         ).first(where: { !$0.isTerminated })?.processIdentifier
     }
 
+    static func mapPermissionStatus(_ status: OSStatus) -> Bool? {
+        switch Int(status) {
+        case Int(noErr):
+            return true
+        case Int(errAEEventNotPermitted): // -1743
+            return false
+        default:
+            return nil
+        }
+    }
+
     static func mapOSStatus(_ status: OSStatus, message: String? = nil) -> SpotifyBridgeError {
         switch Int(status) {
         case Int(errAEEventNotPermitted): // -1743
@@ -472,13 +575,13 @@ public final class AppleEventSpotifyBridge: SpotifyBridgeProtocol, Sendable {
 }
 
 /// Thread-safe CoreServices Apple Event transport for Spotify's `.sdef` interface.
-private struct LiveSpotifyAppleEventClient: SpotifyAppleEventClient {
+internal struct LiveSpotifyAppleEventClient: SpotifyAppleEventClient {
     private static let logger = Logger(subsystem: "com.lyrift.app", category: "SpotifyAppleEvents")
 
     // Four-character codes verified directly from `/Applications/Spotify.app`'s `.sdef`.
     private static let spotifySuite: AEEventClass = fourCharCode("spfy")
     private static let propPlayerState: OSType = fourCharCode("pPlS")
-    private static let propPlayerPosition: OSType = fourCharCode("pPos")
+    static let propPlayerPosition: OSType = fourCharCode("pPos")
     private static let propCurrentTrack: OSType = fourCharCode("pTrk")
     private static let propTrackID: OSType = fourCharCode("ID  ")
     private static let propTrackName: OSType = fourCharCode("pnam")
@@ -509,7 +612,7 @@ private struct LiveSpotifyAppleEventClient: SpotifyAppleEventClient {
             returnID: AEReturnID(kAutoGenerateReturnID),
             transactionID: AETransactionID(kAnyTransactionID)
         )
-        event.setParam(objectSpecifier(for: property), forKeyword: AEKeyword(keyDirectObject))
+        event.setParam(Self.objectSpecifier(for: property), forKeyword: AEKeyword(keyDirectObject))
 
         let reply = try send(event: event, timeout: timeout)
 
@@ -517,8 +620,8 @@ private struct LiveSpotifyAppleEventClient: SpotifyAppleEventClient {
             let status = OSStatus(errNum)
             let errMsg = reply.paramDescriptor(forKeyword: AEKeyword(keyErrorString))?.stringValue
 
-            // Fatal transport/TCC/lifecycle errors always propagate.
-            if Self.isFatalStatus(status) || property == .playerState {
+            // Fatal transport/TCC/lifecycle errors and core state/position errors always propagate.
+            if Self.isFatalStatus(status) || property == .playerState || property == .playerPosition {
                 throw AppleEventSpotifyBridge.mapOSStatus(status, message: errMsg)
             }
 
@@ -549,27 +652,76 @@ private struct LiveSpotifyAppleEventClient: SpotifyAppleEventClient {
         targetPID: pid_t,
         timeout: TimeInterval
     ) throws {
-        let eventID: AEEventID
+        let event: NSAppleEventDescriptor
         switch command {
-        case .playPause: eventID = Self.cmdPlayPause
-        case .nextTrack: eventID = Self.cmdNextTrack
-        case .previousTrack: eventID = Self.cmdPreviousTrack
+        case .playPause:
+            event = Self.makeSpotifyCommandEvent(eventID: Self.cmdPlayPause, targetPID: targetPID)
+        case .nextTrack:
+            event = Self.makeSpotifyCommandEvent(eventID: Self.cmdNextTrack, targetPID: targetPID)
+        case .previousTrack:
+            event = Self.makeSpotifyCommandEvent(eventID: Self.cmdPreviousTrack, targetPID: targetPID)
+        case .setPlayerPosition(let position):
+            event = Self.makeSetPlayerPositionEvent(position: position, targetPID: targetPID)
         }
-
-        let target = NSAppleEventDescriptor(processIdentifier: targetPID)
-        let event = NSAppleEventDescriptor(
-            eventClass: Self.spotifySuite,
-            eventID: eventID,
-            targetDescriptor: target,
-            returnID: AEReturnID(kAutoGenerateReturnID),
-            transactionID: AETransactionID(kAnyTransactionID)
-        )
 
         let reply = try send(event: event, timeout: timeout)
         if let errNum = reply.paramDescriptor(forKeyword: AEKeyword(keyErrorNumber))?.int32Value, errNum != 0 {
             let errMsg = reply.paramDescriptor(forKeyword: AEKeyword(keyErrorString))?.stringValue
             throw AppleEventSpotifyBridge.mapOSStatus(OSStatus(errNum), message: errMsg)
         }
+    }
+
+    func checkAutomationPermissionSilently(targetPID: pid_t) -> OSStatus {
+        let target = NSAppleEventDescriptor(processIdentifier: targetPID)
+        return withExtendedLifetime(target) {
+            guard let aeDesc = target.aeDesc else {
+                return OSStatus(procNotFound)
+            }
+            return AEDeterminePermissionToAutomateTarget(
+                aeDesc,
+                AEEventClass(typeWildCard),
+                AEEventID(typeWildCard),
+                false
+            )
+        }
+    }
+
+    private static func makeSpotifyCommandEvent(
+        eventID: AEEventID,
+        targetPID: pid_t
+    ) -> NSAppleEventDescriptor {
+        let target = NSAppleEventDescriptor(processIdentifier: targetPID)
+        return NSAppleEventDescriptor(
+            eventClass: Self.spotifySuite,
+            eventID: eventID,
+            targetDescriptor: target,
+            returnID: AEReturnID(kAutoGenerateReturnID),
+            transactionID: AETransactionID(kAnyTransactionID)
+        )
+    }
+
+    static func makeSetPlayerPositionEvent(
+        position: TimeInterval,
+        targetPID: pid_t
+    ) -> NSAppleEventDescriptor {
+        let clamped = position.isFinite ? max(0, position) : 0
+        let target = NSAppleEventDescriptor(processIdentifier: targetPID)
+        let event = NSAppleEventDescriptor(
+            eventClass: AEEventClass(kAECoreSuite),
+            eventID: AEEventID(kAESetData),
+            targetDescriptor: target,
+            returnID: AEReturnID(kAutoGenerateReturnID),
+            transactionID: AETransactionID(kAnyTransactionID)
+        )
+        event.setParam(
+            objectSpecifier(for: .playerPosition),
+            forKeyword: AEKeyword(keyDirectObject)
+        )
+        event.setParam(
+            NSAppleEventDescriptor(double: clamped),
+            forKeyword: AEKeyword(keyAEData)
+        )
+        return event
     }
 
     private func send(event: NSAppleEventDescriptor, timeout: TimeInterval) throws -> NSAppleEventDescriptor {
@@ -584,7 +736,7 @@ private struct LiveSpotifyAppleEventClient: SpotifyAppleEventClient {
         }
     }
 
-    private func objectSpecifier(for property: SpotifyAppleEventProperty) -> NSAppleEventDescriptor {
+    private static func objectSpecifier(for property: SpotifyAppleEventProperty) -> NSAppleEventDescriptor {
         switch property {
         case .playerState:
             return propertySpecifier(Self.propPlayerState, container: .null())
@@ -603,11 +755,11 @@ private struct LiveSpotifyAppleEventClient: SpotifyAppleEventClient {
         }
     }
 
-    private func currentTrackSpecifier() -> NSAppleEventDescriptor {
+    private static func currentTrackSpecifier() -> NSAppleEventDescriptor {
         propertySpecifier(Self.propCurrentTrack, container: .null())
     }
 
-    private func propertySpecifier(
+    private static func propertySpecifier(
         _ propertyCode: OSType,
         container: NSAppleEventDescriptor
     ) -> NSAppleEventDescriptor {
