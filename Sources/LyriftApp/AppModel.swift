@@ -1,9 +1,7 @@
 import AppKit
 import Foundation
 import LyriftCore
-import Network
 import Observation
-import os
 import OSLog
 
 public enum LyricsLoadState: Equatable, Sendable {
@@ -20,58 +18,6 @@ public enum LyricsLoadState: Equatable, Sendable {
         }
         return nil
     }
-}
-
-public enum UpdateUIState: Equatable, Sendable {
-    case idle
-    case checking
-    case upToDate(String)
-    case available(ReleaseInfo)
-    case installing(ReleaseInfo, UpdateInstallStage)
-    case failed(String)
-}
-
-/// Injectable network connectivity observer used for auto-retrying failed lyrics fetches on reconnect.
-public protocol NetworkPathMonitoring: AnyObject, Sendable {
-    func start(onStatusChange: @escaping @Sendable (Bool) -> Void)
-    func stop()
-}
-
-/// Live `NWPathMonitor` implementation on a dedicated utility queue.
-public final class NWNetworkPathMonitor: NetworkPathMonitoring, @unchecked Sendable {
-    private let queue = DispatchQueue(label: "com.lyrift.network.pathmonitor", qos: .utility)
-    private let monitorLock = OSAllocatedUnfairLock<NWPathMonitor?>(initialState: nil)
-
-    public init() {}
-
-    public func start(onStatusChange: @escaping @Sendable (Bool) -> Void) {
-        let newMonitor = NWPathMonitor()
-        newMonitor.pathUpdateHandler = { path in
-            onStatusChange(path.status == .satisfied)
-        }
-
-        let previous = monitorLock.withLock { current -> NWPathMonitor? in
-            let old = current
-            current = newMonitor
-            return old
-        }
-        previous?.cancel()
-        newMonitor.start(queue: queue)
-    }
-
-    public func stop() {
-        let existing = monitorLock.withLock { current -> NWPathMonitor? in
-            let old = current
-            current = nil
-            return old
-        }
-        existing?.cancel()
-    }
-}
-
-private struct UpdateCheckRequest {
-    let id: UInt64
-    var isSilent: Bool
 }
 
 @MainActor
@@ -106,7 +52,7 @@ public final class AppModel {
             }
 
             if oldValue.autoCheckUpdates != settings.autoCheckUpdates, isStarted {
-                reschedulePeriodicUpdateChecks(immediateLaunchDelay: false)
+                updates.setAutomaticChecks(enabled: settings.autoCheckUpdates, isLaunch: false)
             }
 
             if !isVisible && isOptionKeyPressed {
@@ -128,8 +74,6 @@ public final class AppModel {
     public private(set) var isAutomationPermissionDenied = false
     public private(set) var lastBridgeError: String?
     public private(set) var cachedTrackCount = 0
-    public private(set) var updateState: UpdateUIState = .idle
-    public private(set) var lastCheckedReleaseURL: URL?
     public private(set) var launchAtLoginStatus: LaunchAtLoginStatus
     public private(set) var lastLaunchAtLoginError: String?
     public private(set) var candidateSearchResults: [LyricsSearchCandidate] = []
@@ -139,14 +83,6 @@ public final class AppModel {
 
     public var isLaunchAtLoginEnabled: Bool {
         launchAtLoginStatus == .enabled
-    }
-
-    public var currentVersion: SemanticVersion {
-        currentVersionProvider()
-    }
-
-    public var releasesPageURL: URL {
-        lastCheckedReleaseURL ?? UpdateService.defaultReleasesURL
     }
 
     public var isOptionKeyPressed = false {
@@ -214,28 +150,20 @@ public final class AppModel {
     internal var isRenderTimerScheduled: Bool { renderTimer != nil }
     internal private(set) var scheduledRenderTimerInterval: TimeInterval?
 
+    private let updates: UpdateController
     private let monitor: SpotifyPlaybackMonitor
     private let lyricsService: LyricsService
-    private let updateService: UpdateService
-    private let updateInstaller: UpdateInstaller
     private let networkMonitor: any NetworkPathMonitoring
     private let launchAtLoginService: any LaunchAtLoginControlling
     private let userDefaults: UserDefaults
     private let settingsSaveDebounceNanoseconds: UInt64
-    private let initialUpdateCheckDelayNanoseconds: UInt64
-    private let periodicUpdateCheckIntervalNanoseconds: UInt64
     private let now: @Sendable () -> Date
-    private let currentVersionProvider: @Sendable () -> SemanticVersion
-    private let updateTargetAppURL: URL
-    private let terminateApp: @MainActor () -> Void
     private let openURL: @MainActor (URL) -> Void
 
     private var isStarted = false
     private var monitorTask: Task<Void, Never>?
     private var lyricsTask: Task<Void, Never>?
     private var candidateSearchTask: Task<Void, Never>?
-    private var updateTask: Task<Void, Never>?
-    private var periodicUpdateTask: Task<Void, Never>?
     private var cacheCountTask: Task<Void, Never>?
     private var settingsSaveTask: Task<Void, Never>?
     private var offsetSaveTask: Task<Void, Never>?
@@ -243,8 +171,6 @@ public final class AppModel {
     private var renderTimer: Timer?
     private var positionEstimator = PlaybackPositionEstimator()
     private var activeTrackKey: String?
-    private var inFlightUpdateCheck: UpdateCheckRequest?
-    private var updateCheckCounter: UInt64 = 0
     private var candidateSearchGeneration: UInt64 = 0
     /// The most recent manual lyrics choice; each new choice waits for it so choices are saved and
     /// shown in click order, even when the picker was closed and reopened in between.
@@ -252,6 +178,8 @@ public final class AppModel {
     private var offsetRevision: UInt64 = 0
     private var hasResolvedOffsetForActiveTrack = false
     private var lastNetworkSatisfied: Bool?
+    /// The lyrics on screen are cached ones shown because no provider could be reached.
+    private var isShowingOfflineFallback = false
 
     public init(
         monitor: SpotifyPlaybackMonitor = SpotifyPlaybackMonitor(),
@@ -274,18 +202,21 @@ public final class AppModel {
         self.settings = AppSettings.load(from: userDefaults)
         self.monitor = monitor
         self.lyricsService = lyricsService
-        self.updateService = updateService
-        self.updateInstaller = updateInstaller
+        self.updates = UpdateController(
+            service: updateService,
+            installer: updateInstaller,
+            currentVersionProvider: currentVersionProvider,
+            targetAppURL: updateTargetAppURL,
+            initialCheckDelayNanoseconds: initialUpdateCheckDelayNanoseconds,
+            checkIntervalNanoseconds: periodicUpdateCheckIntervalNanoseconds,
+            terminateApp: terminateApp,
+            openURL: openURL
+        )
         self.networkMonitor = networkMonitor
         self.launchAtLoginService = launchAtLoginService
         self.launchAtLoginStatus = launchAtLoginService.status()
         self.settingsSaveDebounceNanoseconds = settingsSaveDebounceNanoseconds
-        self.initialUpdateCheckDelayNanoseconds = initialUpdateCheckDelayNanoseconds
-        self.periodicUpdateCheckIntervalNanoseconds = periodicUpdateCheckIntervalNanoseconds
         self.now = now
-        self.currentVersionProvider = currentVersionProvider
-        self.updateTargetAppURL = updateTargetAppURL
-        self.terminateApp = terminateApp
         self.openURL = openURL
     }
 
@@ -318,7 +249,7 @@ public final class AppModel {
             await self?.refreshCacheCount()
         }
 
-        reschedulePeriodicUpdateChecks(immediateLaunchDelay: true)
+        updates.setAutomaticChecks(enabled: settings.autoCheckUpdates, isLaunch: true)
     }
 
     public func stop() {
@@ -329,11 +260,7 @@ public final class AppModel {
         lyricsTask?.cancel()
         lyricsTask = nil
         clearCandidateSearch()
-        updateTask?.cancel()
-        updateTask = nil
-        inFlightUpdateCheck = nil
-        periodicUpdateTask?.cancel()
-        periodicUpdateTask = nil
+        updates.stop()
         cacheCountTask?.cancel()
         cacheCountTask = nil
 
@@ -592,6 +519,7 @@ public final class AppModel {
                 hasResolvedOffsetForActiveTrack = true
             }
 
+            isShowingOfflineFallback = false
             lyricsState = .loaded(document, fromCache: false)
             recomputeCurrentFrame(force: true)
             await refreshCacheCount()
@@ -748,103 +676,19 @@ public final class AppModel {
 
     // MARK: - Software Update
 
+    public var updateState: UpdateUIState { updates.state }
+    public var currentVersion: SemanticVersion { updates.currentVersion }
+
     public func checkForUpdates(silent: Bool = false) {
-        if case .installing = updateState { return }
-
-        if var inFlight = inFlightUpdateCheck {
-            // Never restart a check that is already running: a background check must not cancel the
-            // one the user started, and a user check simply takes over the running background one.
-            if !silent && inFlight.isSilent {
-                inFlight.isSilent = false
-                inFlightUpdateCheck = inFlight
-                updateState = .checking
-            }
-            return
-        }
-
-        updateTask?.cancel()
-        updateCheckCounter &+= 1
-        let checkID = updateCheckCounter
-        inFlightUpdateCheck = UpdateCheckRequest(id: checkID, isSilent: silent)
-
-        if !silent {
-            updateState = .checking
-        }
-
-        let current = currentVersion
-        updateTask = Task { [weak self] in
-            guard let self else { return }
-            let outcome: Result<UpdateCheckResult, Error>
-            do {
-                outcome = .success(try await self.updateService.checkForUpdates(
-                    currentVersion: current,
-                    repository: UpdateService.defaultRepository
-                ))
-            } catch {
-                outcome = .failure(error)
-            }
-
-            guard let request = self.inFlightUpdateCheck, request.id == checkID else { return }
-            self.inFlightUpdateCheck = nil
-            guard !Task.isCancelled else { return }
-
-            switch outcome {
-            case .success(.updateAvailable(let release)):
-                self.lastCheckedReleaseURL = release.htmlURL
-                self.updateState = .available(release)
-            case .success(.upToDate(_, let latest)):
-                if !request.isSilent {
-                    self.updateState = .upToDate("v\(latest.description)")
-                }
-            case .failure(let error):
-                Self.logger.error("Update check failed: \(error.localizedDescription, privacy: .public)")
-                if !request.isSilent {
-                    self.updateState = .failed(error.localizedDescription)
-                }
-            }
-        }
+        updates.check(silent: silent)
     }
 
     public func installUpdate(_ release: ReleaseInfo) {
-        if case .installing = updateState { return }
-        lastCheckedReleaseURL = release.htmlURL
-
-        guard release.canAutoInstall else {
-            openReleasePage(release.htmlURL)
-            return
-        }
-
-        updateTask?.cancel()
-        inFlightUpdateCheck = nil
-        updateState = .installing(release, .downloading(progress: 0))
-
-        let targetAppURL = updateTargetAppURL
-        updateTask = Task { [weak self] in
-            guard let self else { return }
-            do {
-                try await self.updateInstaller.installUpdate(
-                    release: release,
-                    targetAppURL: targetAppURL
-                ) { [weak self] stage in
-                    Task { @MainActor [weak self] in
-                        self?.updateState = .installing(release, stage)
-                    }
-                }
-                guard !Task.isCancelled else { return }
-                // Detached swap helper is now waiting for this process to exit.
-                self.terminateApp()
-            } catch {
-                guard !Task.isCancelled else { return }
-                Self.logger.error("Update installation failed: \(error.localizedDescription, privacy: .public)")
-                self.updateState = .failed(error.localizedDescription)
-            }
-        }
+        updates.install(release)
     }
 
     public func dismissUpdateError() {
-        if case .failed = updateState {
-            updateState = .idle
-        }
+        updates.dismissError()
     }
 
     public func openReleasePage(_ url: URL) {
@@ -852,39 +696,7 @@ public final class AppModel {
     }
 
     public func openReleasesPage() {
-        openURL(releasesPageURL)
-    }
-
-    private func reschedulePeriodicUpdateChecks(immediateLaunchDelay: Bool) {
-        periodicUpdateTask?.cancel()
-        periodicUpdateTask = nil
-
-        guard isStarted, settings.autoCheckUpdates else { return }
-
-        let initialDelay = immediateLaunchDelay
-            ? initialUpdateCheckDelayNanoseconds
-            : periodicUpdateCheckIntervalNanoseconds
-        let repeatInterval = periodicUpdateCheckIntervalNanoseconds
-
-        periodicUpdateTask = Task { [weak self] in
-            if initialDelay > 0 {
-                try? await Task.sleep(nanoseconds: initialDelay)
-            }
-            guard !Task.isCancelled, let self else { return }
-            if self.settings.autoCheckUpdates {
-                self.checkForUpdates(silent: true)
-            }
-
-            while !Task.isCancelled {
-                if repeatInterval > 0 {
-                    try? await Task.sleep(nanoseconds: repeatInterval)
-                }
-                guard !Task.isCancelled else { break }
-                if self.settings.autoCheckUpdates {
-                    self.checkForUpdates(silent: true)
-                }
-            }
-        }
+        openURL(updates.releasesPageURL)
     }
 
     // MARK: - Internal State Machine
@@ -893,17 +705,21 @@ public final class AppModel {
         let wasSatisfied = lastNetworkSatisfied
         lastNetworkSatisfied = isSatisfied
 
+        var needsRetry = isShowingOfflineFallback
+        if case .failed = lyricsState {
+            needsRetry = true
+        }
         guard isSatisfied,
               wasSatisfied == false,
-              case .failed = lyricsState,
+              needsRetry,
               let track = snapshot.track,
               track.isMusicTrack
         else {
             return
         }
 
-        Self.logger.info("Network connectivity restored; retrying failed lyrics fetch for '\(track.name, privacy: .private)'")
-        fetchLyrics(for: track, forceRefresh: false)
+        Self.logger.info("Network connectivity restored; retrying lyrics fetch for '\(track.name, privacy: .private)'")
+        fetchLyrics(for: track, forceRefresh: false, keepsCurrentLyrics: isShowingOfflineFallback)
     }
 
     private func handleMonitorEvent(_ event: PlaybackMonitorEvent) {
@@ -963,8 +779,10 @@ public final class AppModel {
         }
     }
 
-    private func fetchLyrics(for track: Track, forceRefresh: Bool) {
+    /// - Parameter keepsCurrentLyrics: Leaves the lyrics on screen until the lookup has an answer.
+    private func fetchLyrics(for track: Track, forceRefresh: Bool, keepsCurrentLyrics: Bool = false) {
         lyricsTask?.cancel()
+        isShowingOfflineFallback = false
 
         guard track.isMusicTrack else {
             lyricsTask = nil
@@ -974,8 +792,10 @@ public final class AppModel {
             return
         }
 
-        lyricsState = .loading
-        stopRenderTimer()
+        if !keepsCurrentLyrics {
+            lyricsState = .loading
+            stopRenderTimer()
+        }
 
         let preference = settings.providerPreference
         let capturedOffsetRevision = offsetRevision
@@ -985,35 +805,26 @@ public final class AppModel {
         lyricsTask = Task { [weak self] in
             guard let self else { return }
 
-            let loadedOffset: TimeInterval?
-            let result: LyricsFetchResult
-
             if shouldLoadSavedOffset {
-                async let savedOffset = self.lyricsService.loadUserOffset(for: track)
-                async let fetchResult = self.lyricsService.fetchLyrics(
-                    for: track,
-                    preference: preference,
-                    forceRefresh: forceRefresh
-                )
-                let (offset, fetch) = await (savedOffset, fetchResult)
-                loadedOffset = offset
-                result = fetch
-            } else {
-                loadedOffset = nil
-                result = await self.lyricsService.fetchLyrics(
-                    for: track,
-                    preference: preference,
-                    forceRefresh: forceRefresh
-                )
+                let savedOffset = await self.lyricsService.loadUserOffset(for: track)
+                guard !Task.isCancelled, self.activeTrackKey == expectedTrackKey else { return }
+                if self.offsetRevision == capturedOffsetRevision {
+                    self.userOffset = savedOffset
+                    self.hasResolvedOffsetForActiveTrack = true
+                }
             }
 
+            let result = await self.lyricsService.fetchLyrics(
+                for: track,
+                preference: preference,
+                forceRefresh: forceRefresh,
+                showMeanwhile: { [weak self] cached in
+                    await self?.showCachedLyricsWhileSearching(cached, expectedTrackKey: expectedTrackKey)
+                }
+            )
             guard !Task.isCancelled, self.activeTrackKey == expectedTrackKey else { return }
 
-            if let loadedOffset, self.offsetRevision == capturedOffsetRevision {
-                self.userOffset = loadedOffset
-                self.hasResolvedOffsetForActiveTrack = true
-            }
-
+            self.isShowingOfflineFallback = result.isOfflineFallback
             switch result.status {
             case let .found(doc, fromCache):
                 self.lyricsState = .loaded(doc, fromCache: fromCache)
@@ -1026,6 +837,12 @@ public final class AppModel {
             self.recomputeCurrentFrame(force: true)
             await self.refreshCacheCount()
         }
+    }
+
+    private func showCachedLyricsWhileSearching(_ document: LyricsDocument, expectedTrackKey: String) {
+        guard !Task.isCancelled, activeTrackKey == expectedTrackKey else { return }
+        lyricsState = .loaded(document, fromCache: true)
+        recomputeCurrentFrame(force: true)
     }
 
     private func recomputeCurrentFrame(force: Bool) {
