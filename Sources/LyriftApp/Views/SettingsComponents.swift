@@ -44,6 +44,12 @@ struct StylePresetCard: View {
                 startPoint: .topLeading,
                 endPoint: .bottomTrailing
             )
+        case .lightFrosted:
+            return LinearGradient(
+                colors: [Color(red: 0.86, green: 0.89, blue: 0.94), Color(red: 0.94, green: 0.95, blue: 0.98)],
+                startPoint: .topLeading,
+                endPoint: .bottomTrailing
+            )
         }
     }
 

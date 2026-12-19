@@ -1,18 +1,144 @@
 import Foundation
 
+public struct LyricWord: Codable, Equatable, Sendable {
+    public let startTime: TimeInterval
+    public let duration: TimeInterval
+    public let text: String
+
+    public init(startTime: TimeInterval, duration: TimeInterval, text: String) {
+        self.startTime = max(0, startTime.isFinite ? startTime : 0)
+        self.duration = max(0, duration.isFinite ? duration : 0)
+        self.text = text
+    }
+
+    public var endTime: TimeInterval {
+        startTime + duration
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case startTime
+        case duration
+        case text
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        let rawStart = try container.decode(TimeInterval.self, forKey: .startTime)
+        let rawDuration = try container.decode(TimeInterval.self, forKey: .duration)
+        let text = try container.decode(String.self, forKey: .text)
+        self.init(startTime: rawStart, duration: rawDuration, text: text)
+    }
+}
+
 public struct LyricLine: Identifiable, Codable, Equatable, Sendable {
     public let time: TimeInterval
     public let text: String
     public let translation: String?
+    public let romanization: String?
+    public let words: [LyricWord]?
 
     public var id: String {
         "\(Int((time * 1000).rounded()))_\(text)"
     }
 
-    public init(time: TimeInterval, text: String, translation: String? = nil) {
-        self.time = max(0, time)
+    public init(
+        time: TimeInterval,
+        text: String,
+        translation: String? = nil,
+        romanization: String? = nil,
+        words: [LyricWord]? = nil
+    ) {
+        self.time = max(0, time.isFinite ? time : 0)
         self.text = text
         self.translation = translation?.isEmpty == true ? nil : translation
+        self.romanization = romanization?.isEmpty == true ? nil : romanization
+        self.words = (words?.isEmpty == false) ? words : nil
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case time
+        case text
+        case translation
+        case romanization
+        case words
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        let time = try container.decode(TimeInterval.self, forKey: .time)
+        let text = try container.decode(String.self, forKey: .text)
+        let translation = try container.decodeIfPresent(String.self, forKey: .translation)
+        let romanization = try container.decodeIfPresent(String.self, forKey: .romanization)
+        let words = try container.decodeIfPresent([LyricWord].self, forKey: .words)
+        self.init(
+            time: time,
+            text: text,
+            translation: translation,
+            romanization: romanization,
+            words: words
+        )
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(time, forKey: .time)
+        try container.encode(text, forKey: .text)
+        try container.encodeIfPresent(translation, forKey: .translation)
+        try container.encodeIfPresent(romanization, forKey: .romanization)
+        try container.encodeIfPresent(words, forKey: .words)
+    }
+
+    /// Computes piecewise word-level character/span karaoke progress in `[0, 1]` when `words` is non-empty,
+    /// falling back smoothly to linear line progress using `lineEndTime` otherwise.
+    public func karaokeProgress(at effectiveTime: TimeInterval, lineEndTime: TimeInterval?) -> Double {
+        guard effectiveTime.isFinite else { return 0 }
+
+        if let words, !words.isEmpty {
+            var totalWeight = 0.0
+            for word in words {
+                totalWeight += Double(word.text.count)
+            }
+
+            if totalWeight > 0 {
+                var completedWeight = 0.0
+                for index in words.indices {
+                    let word = words[index]
+                    let weight = Double(word.text.count)
+                    guard weight > 0 else { continue }
+
+                    let start = word.startTime
+                    let end: TimeInterval
+                    if word.duration > 0 {
+                        end = start + word.duration
+                    } else if index + 1 < words.count, words[index + 1].startTime > start {
+                        end = words[index + 1].startTime
+                    } else if let lineEndTime, lineEndTime.isFinite, lineEndTime > start {
+                        end = lineEndTime
+                    } else {
+                        end = start
+                    }
+
+                    if effectiveTime < start {
+                        continue
+                    } else if end <= start || effectiveTime >= end {
+                        completedWeight += weight
+                    } else {
+                        let fraction = (effectiveTime - start) / (end - start)
+                        completedWeight += weight * min(1.0, max(0.0, fraction))
+                    }
+                }
+                return min(1.0, max(0.0, completedWeight / totalWeight))
+            }
+        }
+
+        if effectiveTime < time {
+            return 0
+        }
+        guard let lineEndTime, lineEndTime.isFinite, lineEndTime > time else {
+            return 1
+        }
+        let progress = (effectiveTime - time) / (lineEndTime - time)
+        return min(1.0, max(0.0, progress))
     }
 }
 
@@ -20,12 +146,14 @@ public enum LyricsProviderID: String, Codable, Equatable, Sendable, CaseIterable
     case lrclib
     case netease
     case kugou
+    case local
 
     public var displayName: String {
         switch self {
         case .lrclib: return L10n.Providers.lrclib
         case .netease: return L10n.Providers.netease
         case .kugou: return L10n.Providers.kugou
+        case .local: return L10n.Providers.local
         }
     }
 }
@@ -142,5 +270,13 @@ public struct LyricsDocument: Codable, Equatable, Sendable {
 
     public var hasTranslation: Bool {
         lines.contains { $0.translation != nil }
+    }
+
+    public var hasRomanization: Bool {
+        lines.contains { $0.romanization != nil }
+    }
+
+    public var hasWordTimings: Bool {
+        lines.contains { !($0.words?.isEmpty ?? true) }
     }
 }
