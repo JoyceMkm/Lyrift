@@ -18,6 +18,8 @@ public enum LyriftControlTone: Equatable, Sendable {
     case adaptive
     /// Designed for dark translucent HUD surfaces (Floating Lyrics overlay).
     case lightOnDark
+    /// Charcoal ink controls designed for bright frosted glass surfaces (`LyricsStylePreset.lightFrosted`).
+    case darkOnLight
 }
 
 // MARK: - Native AppKit Visual Effect Wrapper
@@ -528,6 +530,7 @@ public struct LyriftGlassPillSurface: View {
     public let blendingMode: NSVisualEffectView.BlendingMode
     public let material: NSVisualEffectView.Material
     public let allowsWindowDrag: Bool
+    public let isLightAppearance: Bool
 
     public init(
         opacity: Double,
@@ -535,7 +538,8 @@ public struct LyriftGlassPillSurface: View {
         isInteractive: Bool = false,
         blendingMode: NSVisualEffectView.BlendingMode = .behindWindow,
         material: NSVisualEffectView.Material = .hudWindow,
-        allowsWindowDrag: Bool = false
+        allowsWindowDrag: Bool = false,
+        isLightAppearance: Bool = false
     ) {
         self.opacity = opacity
         self.cornerRadius = cornerRadius
@@ -543,86 +547,146 @@ public struct LyriftGlassPillSurface: View {
         self.blendingMode = blendingMode
         self.material = material
         self.allowsWindowDrag = allowsWindowDrag
+        self.isLightAppearance = isLightAppearance
     }
 
     private var clampedOpacity: Double {
         min(1.0, max(0.0, opacity))
     }
 
+    private var resolvedMaterial: NSVisualEffectView.Material {
+        if isLightAppearance && material == .hudWindow {
+            return .popover
+        }
+        return material
+    }
+
+    /// Smoothly attenuates glass sheen and rim stroke opacity when `opacity < 0.35` so
+    /// near-transparent pills never leave a harsh bright outline.
+    internal static func rimAttenuation(for opacity: Double) -> Double {
+        let clamped = min(1.0, max(0.0, opacity))
+        guard clamped < 0.35 else { return 1.0 }
+        return clamped / 0.35
+    }
+
     public var body: some View {
         let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+        let rimScale = Self.rimAttenuation(for: clampedOpacity)
 
         ZStack {
             if blendingMode == .withinWindow {
                 // Inside Settings stage preview, combine native SwiftUI `.ultraThinMaterial`
                 // (which authentically refracts sibling SwiftUI wallpaper gradients) with a
-                // dark HUD tint so the preview matches the live desktop `.hudWindow` panel.
+                // matching light or dark tint so the preview mirrors the live desktop panel.
                 LyriftVisualEffectView(
-                    material: material,
+                    material: resolvedMaterial,
                     blendingMode: .withinWindow,
                     state: .active,
                     isEmphasized: true,
                     allowsWindowDrag: false
                 )
+                .environment(\.colorScheme, isLightAppearance ? .light : .dark)
                 .opacity(clampedOpacity * 0.25)
 
                 Rectangle()
                     .fill(.ultraThinMaterial)
-                    .environment(\.colorScheme, .dark)
+                    .environment(\.colorScheme, isLightAppearance ? .light : .dark)
                     .opacity(clampedOpacity)
             } else {
                 LyriftVisualEffectView(
-                    material: material,
+                    material: resolvedMaterial,
                     blendingMode: blendingMode,
                     state: .active,
                     isEmphasized: true,
                     allowsWindowDrag: allowsWindowDrag
                 )
+                .environment(\.colorScheme, isLightAppearance ? .light : .dark)
                 .opacity(clampedOpacity)
             }
 
-            // Subtle optical dark tint gradient (never muddy opaque black).
-            LinearGradient(
-                colors: [
-                    Color.black.opacity(clampedOpacity * 0.14),
-                    Color.black.opacity(clampedOpacity * 0.28)
-                ],
-                startPoint: .top,
-                endPoint: .bottom
-            )
+            if isLightAppearance {
+                // Soft bright frosted white wash behind charcoal ink lyrics.
+                LinearGradient(
+                    colors: [
+                        Color.white.opacity(clampedOpacity * 0.62),
+                        Color.white.opacity(clampedOpacity * 0.48)
+                    ],
+                    startPoint: .top,
+                    endPoint: .bottom
+                )
 
-            // Whisper-thin top inner sheen across top 38%.
-            LinearGradient(
-                stops: [
-                    .init(color: Color.white.opacity(0.11), location: 0.0),
-                    .init(color: Color.white.opacity(0.03), location: 0.20),
-                    .init(color: .clear, location: 0.38)
-                ],
-                startPoint: .top,
-                endPoint: .bottom
-            )
+                // Specular top sheen, smoothly attenuated at low opacity.
+                LinearGradient(
+                    stops: [
+                        .init(color: Color.white.opacity(0.42 * rimScale), location: 0.0),
+                        .init(color: Color.white.opacity(0.14 * rimScale), location: 0.22),
+                        .init(color: .clear, location: 0.42)
+                    ],
+                    startPoint: .top,
+                    endPoint: .bottom
+                )
+            } else {
+                // Subtle optical dark tint gradient (never muddy opaque black).
+                LinearGradient(
+                    colors: [
+                        Color.black.opacity(clampedOpacity * 0.14),
+                        Color.black.opacity(clampedOpacity * 0.28)
+                    ],
+                    startPoint: .top,
+                    endPoint: .bottom
+                )
+
+                // Whisper-thin top inner sheen across top 38%, attenuated at low opacity.
+                LinearGradient(
+                    stops: [
+                        .init(color: Color.white.opacity(0.11 * rimScale), location: 0.0),
+                        .init(color: Color.white.opacity(0.03 * rimScale), location: 0.20),
+                        .init(color: .clear, location: 0.38)
+                    ],
+                    startPoint: .top,
+                    endPoint: .bottom
+                )
+            }
         }
         .clipShape(shape)
         .overlay {
             if isInteractive {
                 shape.strokeBorder(
                     LinearGradient(
-                        colors: [
-                            Color.white.opacity(0.58),
-                            Color.accentColor.opacity(0.65)
-                        ],
+                        colors: isLightAppearance
+                            ? [
+                                Color.black.opacity(0.24),
+                                Color.accentColor.opacity(0.72)
+                            ]
+                            : [
+                                Color.white.opacity(0.58),
+                                Color.accentColor.opacity(0.65)
+                            ],
                         startPoint: .topLeading,
                         endPoint: .bottomTrailing
                     ),
                     lineWidth: 1.25
                 )
+            } else if isLightAppearance {
+                shape.strokeBorder(
+                    LinearGradient(
+                        stops: [
+                            .init(color: Color.white.opacity(0.68 * rimScale), location: 0.0),
+                            .init(color: Color.black.opacity(0.08 * rimScale), location: 0.55),
+                            .init(color: Color.black.opacity(0.14 * rimScale), location: 1.0)
+                        ],
+                        startPoint: .top,
+                        endPoint: .bottom
+                    ),
+                    lineWidth: 0.75
+                )
             } else {
                 shape.strokeBorder(
                     LinearGradient(
                         stops: [
-                            .init(color: Color.white.opacity(0.36), location: 0.0),
-                            .init(color: Color.white.opacity(0.12), location: 0.48),
-                            .init(color: Color.white.opacity(0.06), location: 1.0)
+                            .init(color: Color.white.opacity(0.36 * rimScale), location: 0.0),
+                            .init(color: Color.white.opacity(0.12 * rimScale), location: 0.48),
+                            .init(color: Color.white.opacity(0.06 * rimScale), location: 1.0)
                         ],
                         startPoint: .top,
                         endPoint: .bottom
@@ -853,6 +917,10 @@ public struct LyriftTactileButtonStyle: ButtonStyle {
                 if configuration.isPressed { return Color.white.opacity(0.24) }
                 if isHovered { return Color.white.opacity(0.15) }
                 return .clear
+            case .darkOnLight:
+                if configuration.isPressed { return Color.black.opacity(0.16) }
+                if isHovered { return Color.black.opacity(0.09) }
+                return .clear
             }
         }
 
@@ -923,6 +991,7 @@ public struct LyriftStepperPill: View {
     public let decrementHelp: String
     public let resetHelp: String
     public let incrementHelp: String
+    public let isEnabled: Bool
     public let isDecrementDisabled: Bool
     public let isIncrementDisabled: Bool
     public let onDecrement: () -> Void
@@ -936,6 +1005,7 @@ public struct LyriftStepperPill: View {
         decrementHelp: String = "",
         resetHelp: String = "",
         incrementHelp: String = "",
+        isEnabled: Bool = true,
         isDecrementDisabled: Bool = false,
         isIncrementDisabled: Bool = false,
         onDecrement: @escaping () -> Void,
@@ -948,6 +1018,7 @@ public struct LyriftStepperPill: View {
         self.decrementHelp = decrementHelp
         self.resetHelp = resetHelp
         self.incrementHelp = incrementHelp
+        self.isEnabled = isEnabled
         self.isDecrementDisabled = isDecrementDisabled
         self.isIncrementDisabled = isIncrementDisabled
         self.onDecrement = onDecrement
@@ -955,10 +1026,23 @@ public struct LyriftStepperPill: View {
         self.onIncrement = onIncrement
     }
 
+    private var canDecrement: Bool {
+        isEnabled && !isDecrementDisabled
+    }
+
+    private var canIncrement: Bool {
+        isEnabled && !isIncrementDisabled
+    }
+
+    private var isResetDisabled: Bool {
+        !isEnabled || (!canDecrement && !canIncrement)
+    }
+
     private var foregroundColor: Color {
         switch tone {
         case .adaptive: return Color.primary
         case .lightOnDark: return Color.white.opacity(0.92)
+        case .darkOnLight: return Color(red: 0.11, green: 0.12, blue: 0.15, opacity: 0.92)
         }
     }
 
@@ -966,6 +1050,7 @@ public struct LyriftStepperPill: View {
         switch tone {
         case .adaptive: return Color.primary.opacity(0.055)
         case .lightOnDark: return Color.white.opacity(0.09)
+        case .darkOnLight: return Color.black.opacity(0.065)
         }
     }
 
@@ -973,6 +1058,7 @@ public struct LyriftStepperPill: View {
         switch tone {
         case .adaptive: return Color.primary.opacity(0.10)
         case .lightOnDark: return Color.white.opacity(0.16)
+        case .darkOnLight: return Color.black.opacity(0.14)
         }
     }
 
@@ -980,6 +1066,7 @@ public struct LyriftStepperPill: View {
         switch tone {
         case .adaptive: return Color.primary.opacity(0.12)
         case .lightOnDark: return Color.white.opacity(0.18)
+        case .darkOnLight: return Color.black.opacity(0.16)
         }
     }
 
@@ -992,7 +1079,7 @@ public struct LyriftStepperPill: View {
                     .frame(width: 22, height: 22)
             }
             .buttonStyle(.lyriftTactile(shape: .capsule, tone: tone, pressedScale: 0.94))
-            .disabled(isDecrementDisabled)
+            .disabled(!canDecrement)
             .help(decrementHelp)
             .accessibilityLabel(decrementHelp)
 
@@ -1003,11 +1090,13 @@ public struct LyriftStepperPill: View {
                     valueLabel
                 }
                 .buttonStyle(.lyriftTactile(shape: .rounded(4), tone: tone, pressedScale: 0.94))
+                .disabled(isResetDisabled)
                 .help(resetHelp)
                 .accessibilityLabel(resetHelp)
                 .accessibilityValue(valueText)
             } else {
                 valueLabel
+                    .opacity(isResetDisabled ? 0.42 : 1.0)
             }
 
             hairlineDivider
@@ -1019,7 +1108,7 @@ public struct LyriftStepperPill: View {
                     .frame(width: 22, height: 22)
             }
             .buttonStyle(.lyriftTactile(shape: .capsule, tone: tone, pressedScale: 0.94))
-            .disabled(isIncrementDisabled)
+            .disabled(!canIncrement)
             .help(incrementHelp)
             .accessibilityLabel(incrementHelp)
         }
@@ -1079,6 +1168,7 @@ public struct LyriftSegmentedPill<Selection: Hashable>: View {
         switch tone {
         case .adaptive: return Color.primary.opacity(0.06)
         case .lightOnDark: return Color.white.opacity(0.10)
+        case .darkOnLight: return Color.black.opacity(0.07)
         }
     }
 
@@ -1086,6 +1176,15 @@ public struct LyriftSegmentedPill<Selection: Hashable>: View {
         switch tone {
         case .adaptive: return Color.primary.opacity(0.08)
         case .lightOnDark: return Color.white.opacity(0.14)
+        case .darkOnLight: return Color.black.opacity(0.12)
+        }
+    }
+
+    private var hoverFill: Color {
+        switch tone {
+        case .adaptive: return Color.primary.opacity(0.04)
+        case .lightOnDark: return Color.white.opacity(0.08)
+        case .darkOnLight: return Color.black.opacity(0.06)
         }
     }
 
@@ -1097,6 +1196,11 @@ public struct LyriftSegmentedPill<Selection: Hashable>: View {
         case .lightOnDark:
             if isSelected { return Color.white }
             return isHovered ? Color.white.opacity(0.90) : Color.white.opacity(0.68)
+        case .darkOnLight:
+            if isSelected { return Color(red: 0.11, green: 0.12, blue: 0.15, opacity: 0.96) }
+            return isHovered
+                ? Color(red: 0.11, green: 0.12, blue: 0.15, opacity: 0.84)
+                : Color(red: 0.11, green: 0.12, blue: 0.15, opacity: 0.62)
         }
     }
 
@@ -1124,7 +1228,7 @@ public struct LyriftSegmentedPill<Selection: Hashable>: View {
                                     .matchedGeometryEffect(id: "lyriftSegmentedActivePill", in: pillNamespace)
                             } else if isHovered {
                                 Capsule(style: .continuous)
-                                    .fill(tone == .adaptive ? Color.primary.opacity(0.04) : Color.white.opacity(0.08))
+                                    .fill(hoverFill)
                             }
                         }
                         .contentShape(Capsule(style: .continuous))
@@ -1159,6 +1263,14 @@ public struct LyriftSegmentedPill<Selection: Hashable>: View {
                     Capsule(style: .continuous)
                         .strokeBorder(Color.white.opacity(0.28), lineWidth: 0.5)
                 )
+        case .darkOnLight:
+            Capsule(style: .continuous)
+                .fill(Color.white.opacity(0.84))
+                .overlay(
+                    Capsule(style: .continuous)
+                        .strokeBorder(Color.black.opacity(0.12), lineWidth: 0.5)
+                )
+                .shadow(color: Color.black.opacity(0.08), radius: 2, x: 0, y: 1)
         }
     }
 }
@@ -1299,6 +1411,21 @@ public struct PlaybackProgressMicroBar: View {
                 }
             }
         }
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(Self.accessibilityLabelText())
+        .accessibilityValue(Self.accessibilityValueText(position: clamped, duration: duration))
+    }
+
+    public static func accessibilityLabelText() -> String {
+        L10n.MenuBar.playbackProgress
+    }
+
+    public static func accessibilityValueText(position: TimeInterval, duration: TimeInterval) -> String {
+        let clamped = duration > 0 ? min(duration, max(0, position)) : max(0, position)
+        let elapsedText = formatTime(clamped)
+        guard duration > 0 else { return elapsedText }
+        let totalText = formatTime(duration)
+        return L10n.MenuBar.playbackProgressValue(elapsedText, totalText)
     }
 
     public static func formatTime(_ seconds: TimeInterval) -> String {

@@ -20,12 +20,25 @@ public enum LyricsLoadState: Equatable, Sendable {
     }
 }
 
+public struct HUDToast: Equatable, Sendable {
+    public let id: UUID
+    public let symbolName: String?
+    public let text: String
+
+    public init(id: UUID = UUID(), symbolName: String? = nil, text: String) {
+        self.id = id
+        self.symbolName = symbolName
+        self.text = text
+    }
+}
+
 @MainActor
 @Observable
 public final class AppModel {
     private static let logger = Logger(subsystem: "com.lyrift.app", category: "AppModel")
 
     public static let defaultSettingsSaveDebounceNanoseconds: UInt64 = 250_000_000
+    public static let defaultOffsetSaveDebounceNanoseconds: UInt64 = 300_000_000
     public static let defaultInitialUpdateCheckDelayNanoseconds: UInt64 = 4_000_000_000
     public static let defaultPeriodicUpdateCheckIntervalNanoseconds: UInt64 = 24 * 60 * 60 * 1_000_000_000
 
@@ -33,12 +46,15 @@ public final class AppModel {
         didSet {
             guard oldValue != settings else { return }
 
-            let wasVisible = Self.computeBaseOverlayVisible(
+            let wasTracking = Self.computeShouldTrackLiveLyrics(
                 settings: oldValue,
                 snapshot: snapshot,
-                isSettingsWindowOpen: isSettingsWindowOpen
+                isSettingsWindowOpen: isSettingsWindowOpen,
+                settingsForceOverlayPreview: settingsForceOverlayPreview,
+                isFullLyricsWindowOpen: isFullLyricsWindowOpen
             )
             let isVisible = isBaseOverlayVisible
+            let isTracking = shouldTrackLiveLyrics
 
             scheduleDebouncedSettingsSave()
             onSettingsChanged?(settings)
@@ -48,29 +64,66 @@ public final class AppModel {
                track.isMusicTrack,
                lyricsState.document?.isUserSelected != true
             {
-                fetchLyrics(for: track, forceRefresh: true)
+                fetchLyrics(for: track, forceRefresh: false, keepsCurrentLyrics: true)
             }
 
             if oldValue.autoCheckUpdates != settings.autoCheckUpdates, isStarted {
                 updates.setAutomaticChecks(enabled: settings.autoCheckUpdates, isLaunch: false)
             }
 
+            if oldValue.globalHotkeysEnabled != settings.globalHotkeysEnabled {
+                syncGlobalHotkeys()
+            }
+
             if !isVisible && isOptionKeyPressed {
                 isOptionKeyPressed = false
             }
 
-            if !wasVisible && isVisible {
+            if !settings.fadeOnMouseHover && isCursorDodging {
+                isCursorDodging = false
+            }
+            clearCursorDodgingIfNeeded()
+
+            let globalOffsetChanged = oldValue.globalLyricsOffset != settings.globalLyricsOffset
+            if (!wasTracking && isTracking) || globalOffsetChanged {
                 recomputeCurrentFrame(force: true)
-            } else if wasVisible && !isVisible {
+            } else if wasTracking && !isTracking {
                 stopRenderTimer()
+            }
+
+            if oldValue.showInMenuBar != settings.showInMenuBar
+                || oldValue.menuBarLyricsMaxWidth != settings.menuBarLyricsMaxWidth
+                || oldValue.isOverlayVisible != settings.isOverlayVisible
+                || oldValue.isClickThroughLocked != settings.isClickThroughLocked
+            {
+                onMenuBarLyricsChanged?()
             }
         }
     }
 
-    public private(set) var snapshot: PlaybackSnapshot = .idle
-    public private(set) var lyricsState: LyricsLoadState = .idle
-    public private(set) var currentFrame: SyncedLyricsFrame = .empty
+    public private(set) var snapshot: PlaybackSnapshot = .idle {
+        didSet {
+            if oldValue != snapshot {
+                onMenuBarLyricsChanged?()
+            }
+        }
+    }
+    public private(set) var lyricsState: LyricsLoadState = .idle {
+        didSet {
+            if oldValue != lyricsState {
+                onMenuBarLyricsChanged?()
+            }
+        }
+    }
+    public private(set) var currentFrame: SyncedLyricsFrame = .empty {
+        didSet {
+            if oldValue != currentFrame {
+                onMenuBarLyricsChanged?()
+            }
+        }
+    }
     public private(set) var userOffset: TimeInterval = 0
+    public private(set) var hudToast: HUDToast?
     public private(set) var isAutomationPermissionDenied = false
     public private(set) var lastBridgeError: String?
     public private(set) var cachedTrackCount = 0
@@ -88,28 +141,69 @@ public final class AppModel {
     public var isOptionKeyPressed = false {
         didSet {
             if oldValue != isOptionKeyPressed {
+                clearCursorDodgingIfNeeded()
                 onInteractionModeChanged?()
             }
+        }
+    }
+
+    public var isCursorDodging: Bool = false {
+        didSet {
+            if isCursorDodging && (isInteractiveMode || !isBaseOverlayVisible) {
+                isCursorDodging = false
+            }
+        }
+    }
+
+    public var settingsForceOverlayPreview: Bool = true {
+        didSet {
+            guard oldValue != settingsForceOverlayPreview else { return }
+            let wasTracking = Self.computeShouldTrackLiveLyrics(
+                settings: settings,
+                snapshot: snapshot,
+                isSettingsWindowOpen: isSettingsWindowOpen,
+                settingsForceOverlayPreview: oldValue,
+                isFullLyricsWindowOpen: isFullLyricsWindowOpen
+            )
+            let isVisible = isBaseOverlayVisible
+            let isTracking = shouldTrackLiveLyrics
+
+            if !isVisible && isOptionKeyPressed {
+                isOptionKeyPressed = false
+            }
+            clearCursorDodgingIfNeeded()
+
+            if !wasTracking && isTracking {
+                recomputeCurrentFrame(force: true)
+            } else if wasTracking && !isTracking {
+                stopRenderTimer()
+            }
+
+            onOverlayVisibilityNeeded?()
         }
     }
 
     public var isSettingsWindowOpen = false {
         didSet {
             guard oldValue != isSettingsWindowOpen else { return }
-            let wasVisible = Self.computeBaseOverlayVisible(
+            let wasTracking = Self.computeShouldTrackLiveLyrics(
                 settings: settings,
                 snapshot: snapshot,
-                isSettingsWindowOpen: oldValue
+                isSettingsWindowOpen: oldValue,
+                settingsForceOverlayPreview: settingsForceOverlayPreview,
+                isFullLyricsWindowOpen: isFullLyricsWindowOpen
             )
             let isVisible = isBaseOverlayVisible
+            let isTracking = shouldTrackLiveLyrics
 
             if !isVisible && isOptionKeyPressed {
                 isOptionKeyPressed = false
             }
+            clearCursorDodgingIfNeeded()
 
-            if !wasVisible && isVisible {
+            if !wasTracking && isTracking {
                 recomputeCurrentFrame(force: true)
-            } else if wasVisible && !isVisible {
+            } else if wasTracking && !isTracking {
                 stopRenderTimer()
             }
 
@@ -121,13 +215,34 @@ public final class AppModel {
         }
     }
 
+    public var isFullLyricsWindowOpen: Bool = false {
+        didSet {
+            guard oldValue != isFullLyricsWindowOpen else { return }
+            let wasTracking = Self.computeShouldTrackLiveLyrics(
+                settings: settings,
+                snapshot: snapshot,
+                isSettingsWindowOpen: isSettingsWindowOpen,
+                settingsForceOverlayPreview: settingsForceOverlayPreview,
+                isFullLyricsWindowOpen: oldValue
+            )
+            let isTracking = shouldTrackLiveLyrics
+
+            if !wasTracking && isTracking {
+                recomputeCurrentFrame(force: true)
+            } else if wasTracking && !isTracking {
+                stopRenderTimer()
+            }
+        }
+    }
+
     /// Whether the overlay should be displayed independent of temporary `⌥` Option interaction.
     /// Holding `⌥` must NEVER force-show the overlay when Spotify is closed/stopped or overlay is hidden.
     public var isBaseOverlayVisible: Bool {
         Self.computeBaseOverlayVisible(
             settings: settings,
             snapshot: snapshot,
-            isSettingsWindowOpen: isSettingsWindowOpen
+            isSettingsWindowOpen: isSettingsWindowOpen,
+            settingsForceOverlayPreview: settingsForceOverlayPreview
         )
     }
 
@@ -139,24 +254,71 @@ public final class AppModel {
         isBaseOverlayVisible
     }
 
-    /// Callbacks wired by `AppDelegate` to synchronize `NSPanel` window behavior.
+    public var shouldTrackLiveLyrics: Bool {
+        shouldDisplayOverlay || settings.showInMenuBar || isFullLyricsWindowOpen
+    }
+
+    public var currentMenuBarLyricText: String? {
+        guard snapshot.isSpotifyRunning,
+              snapshot.status != .stopped,
+              snapshot.track?.isMusicTrack == true,
+              lyricsState.document?.kind == .synced,
+              let text = currentFrame.currentLine?.text
+        else {
+            return nil
+        }
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? nil : trimmed
+    }
+
+    public var effectiveLyricsOffset: TimeInterval {
+        userOffset + settings.globalLyricsOffset + LyricsSyncEngine.defaultDisplayLeadTime
+    }
+
+    public var canAdjustTimingOffsetInUI: Bool {
+        snapshot.track?.isMusicTrack == true && lyricsState.document?.kind == .synced
+    }
+
+    public var canExportCurrentLRC: Bool {
+        lyricsState.document?.lines.isEmpty == false
+    }
+
+    public func estimatedPlaybackPosition(at date: Date? = nil) -> TimeInterval {
+        positionEstimator.position(at: date ?? now())
+    }
+
+    public func estimatedEffectiveLyricsTime(at date: Date? = nil) -> TimeInterval {
+        estimatedPlaybackPosition(at: date) + effectiveLyricsOffset
+    }
+
+    /// Callbacks wired by `AppDelegate` to synchronize `NSPanel`, menu bar, and secondary windows.
     public var onSettingsChanged: ((AppSettings) -> Void)?
     public var onInteractionModeChanged: (() -> Void)?
     public var onOverlayVisibilityNeeded: (() -> Void)?
     public var onResetOverlayPosition: (() -> Void)?
     public var onOpenSettings: (() -> Void)?
+    public var onMenuBarLyricsChanged: (() -> Void)?
+    public var onOpenFullLyrics: (() -> Void)?
+    public var onOpenOnboarding: (() -> Void)?
 
     /// Exposed internally for deterministic event-driven timer verification in unit tests.
     internal var isRenderTimerScheduled: Bool { renderTimer != nil }
     internal private(set) var scheduledRenderTimerInterval: TimeInterval?
+
+    private struct PendingOffsetSave {
+        let offset: TimeInterval
+        let track: Track
+    }
 
     private let updates: UpdateController
     private let monitor: SpotifyPlaybackMonitor
     private let lyricsService: LyricsService
     private let networkMonitor: any NetworkPathMonitoring
     private let launchAtLoginService: any LaunchAtLoginControlling
+    private let hotkeyService: (any GlobalHotkeyControlling)?
     private let userDefaults: UserDefaults
     private let settingsSaveDebounceNanoseconds: UInt64
+    private let offsetSaveDebounceNanoseconds: UInt64
     private let now: @Sendable () -> Date
     private let openURL: @MainActor (URL) -> Void
 
@@ -166,7 +328,11 @@ public final class AppModel {
     private var candidateSearchTask: Task<Void, Never>?
     private var cacheCountTask: Task<Void, Never>?
     private var settingsSaveTask: Task<Void, Never>?
+    private var offsetDebounceTask: Task<Void, Never>?
     private var offsetSaveTask: Task<Void, Never>?
+    private var hudToastTask: Task<Void, Never>?
+    private var playbackControlTask: Task<Void, Never>?
+    private var pendingOffsetSave: PendingOffsetSave?
     private var hasPendingSettingsSave = false
     private var renderTimer: Timer?
     private var positionEstimator = PlaybackPositionEstimator()
@@ -188,8 +354,10 @@ public final class AppModel {
         updateInstaller: UpdateInstaller = UpdateInstaller(),
         networkMonitor: any NetworkPathMonitoring = NWNetworkPathMonitor(),
         launchAtLoginService: any LaunchAtLoginControlling = SystemLaunchAtLoginService(),
+        hotkeyService: (any GlobalHotkeyControlling)? = nil,
         userDefaults: UserDefaults = .standard,
         settingsSaveDebounceNanoseconds: UInt64 = AppModel.defaultSettingsSaveDebounceNanoseconds,
+        offsetSaveDebounceNanoseconds: UInt64 = AppModel.defaultOffsetSaveDebounceNanoseconds,
         initialUpdateCheckDelayNanoseconds: UInt64 = AppModel.defaultInitialUpdateCheckDelayNanoseconds,
         periodicUpdateCheckIntervalNanoseconds: UInt64 = AppModel.defaultPeriodicUpdateCheckIntervalNanoseconds,
         now: @escaping @Sendable () -> Date = PlaybackClock.now,
@@ -215,7 +383,9 @@ public final class AppModel {
         self.networkMonitor = networkMonitor
         self.launchAtLoginService = launchAtLoginService
         self.launchAtLoginStatus = launchAtLoginService.status()
+        self.hotkeyService = hotkeyService
         self.settingsSaveDebounceNanoseconds = settingsSaveDebounceNanoseconds
+        self.offsetSaveDebounceNanoseconds = offsetSaveDebounceNanoseconds
         self.now = now
         self.openURL = openURL
     }
@@ -250,6 +420,7 @@ public final class AppModel {
         }
 
         updates.setAutomaticChecks(enabled: settings.autoCheckUpdates, isLaunch: true)
+        syncGlobalHotkeys()
     }
 
     public func stop() {
@@ -260,16 +431,114 @@ public final class AppModel {
         lyricsTask?.cancel()
         lyricsTask = nil
         clearCandidateSearch()
+        dismissHUDToast()
         updates.stop()
         cacheCountTask?.cancel()
         cacheCountTask = nil
 
+        hotkeyService?.unregisterAll()
         networkMonitor.stop()
         lastNetworkSatisfied = nil
 
+        if isCursorDodging {
+            isCursorDodging = false
+        }
+
+        flushPendingOffsetSave()
         flushPendingSettingsSave()
         stopRenderTimer()
         monitor.stop()
+    }
+
+    // MARK: - Transient HUD Toast
+
+    public func showHUDToast(
+        symbolName: String? = nil,
+        text: String,
+        durationNanoseconds: UInt64 = 1_400_000_000
+    ) {
+        hudToastTask?.cancel()
+        let toast = HUDToast(id: UUID(), symbolName: symbolName, text: text)
+        hudToast = toast
+        hudToastTask = Task { [weak self] in
+            if durationNanoseconds > 0 {
+                try? await Task.sleep(nanoseconds: durationNanoseconds)
+            }
+            guard !Task.isCancelled, let self else { return }
+            if self.hudToast?.id == toast.id {
+                self.hudToast = nil
+                self.hudToastTask = nil
+            }
+        }
+    }
+
+    public func dismissHUDToast() {
+        hudToastTask?.cancel()
+        hudToastTask = nil
+        if hudToast != nil {
+            hudToast = nil
+        }
+    }
+
+    // MARK: - Global Hotkeys
+
+    private func syncGlobalHotkeys() {
+        guard let hotkeyService else { return }
+        guard isStarted, settings.globalHotkeysEnabled else {
+            hotkeyService.unregisterAll()
+            return
+        }
+        hotkeyService.setEnabled(true, bindings: GlobalHotkeyAction.defaultBindings) { [weak self] action in
+            self?.handleGlobalHotkey(action)
+        }
+    }
+
+    public func handleGlobalHotkey(_ action: GlobalHotkeyAction) {
+        switch action {
+        case .toggleOverlay:
+            settings.isOverlayVisible.toggle()
+            showHUDToast(
+                symbolName: settings.isOverlayVisible ? "eye.fill" : "eye.slash.fill",
+                text: settings.isOverlayVisible
+                    ? "\(L10n.MenuBar.tileLyricsVisible) · \(L10n.MenuBar.tileLyricsOn)"
+                    : "\(L10n.MenuBar.tileLyricsVisible) · \(L10n.MenuBar.tileLyricsOff)"
+            )
+        case .toggleClickThrough:
+            settings.isClickThroughLocked.toggle()
+            showHUDToast(
+                symbolName: settings.isClickThroughLocked ? "lock.fill" : "lock.open.fill",
+                text: settings.isClickThroughLocked
+                    ? L10n.MenuBar.tileLocked
+                    : L10n.MenuBar.tileUnlocked
+            )
+        case .decreaseOffset:
+            guard snapshot.track?.isMusicTrack == true else { return }
+            adjustOffset(by: -Self.fineOffsetStep)
+            showHUDToast(
+                symbolName: "clock.arrow.2.circlepath",
+                text: "\(L10n.MenuBar.syncOffset) \(LyricsFormatting.formattedOffset(userOffset))"
+            )
+        case .increaseOffset:
+            guard snapshot.track?.isMusicTrack == true else { return }
+            adjustOffset(by: Self.fineOffsetStep)
+            showHUDToast(
+                symbolName: "clock.arrow.2.circlepath",
+                text: "\(L10n.MenuBar.syncOffset) \(LyricsFormatting.formattedOffset(userOffset))"
+            )
+        case .resetOffset:
+            guard snapshot.track?.isMusicTrack == true else { return }
+            resetOffset()
+            showHUDToast(
+                symbolName: "clock.arrow.2.circlepath",
+                text: "\(L10n.MenuBar.syncOffset) \(LyricsFormatting.formattedOffset(userOffset))"
+            )
+        case .openFullLyrics:
+            openFullLyricsWindow()
+            showHUDToast(
+                symbolName: "text.alignleft",
+                text: L10n.MenuBar.fullLyricsButton
+            )
+        }
     }
 
     // MARK: - Settings Persistence
@@ -315,11 +584,47 @@ public final class AppModel {
         }
     }
 
+    public func seek(to positionSeconds: TimeInterval) {
+        let finite = positionSeconds.isFinite ? positionSeconds : 0
+        var clamped = max(0, finite)
+        if let duration = snapshot.track?.duration, duration > 0 {
+            clamped = min(duration, clamped)
+        }
+
+        if snapshot.isSpotifyRunning, let track = snapshot.track {
+            let timestamp = now()
+            let optimistic = PlaybackSnapshot(
+                status: snapshot.status,
+                track: track,
+                position: clamped,
+                capturedAt: timestamp,
+                isSpotifyRunning: snapshot.isSpotifyRunning,
+                positionUncertainty: 0
+            )
+            snapshot = optimistic
+            positionEstimator = PlaybackPositionEstimator(snapshot: optimistic)
+            recomputeCurrentFrame(force: true)
+        }
+
+        let targetPosition = clamped
+        performPlaybackControl("seek") { [monitor] in
+            try await monitor.seek(to: targetPosition)
+        }
+    }
+
+    public func dismissBridgeError() {
+        if lastBridgeError != nil {
+            lastBridgeError = nil
+        }
+    }
+
     private func performPlaybackControl(
         _ actionName: String,
         operation: @escaping @Sendable () async throws -> Void
     ) {
-        Task { [weak self] in
+        let previousTask = playbackControlTask
+        playbackControlTask = Task { [weak self] in
+            _ = await previousTask?.value
             do {
                 try await operation()
                 guard let self else { return }
@@ -492,7 +797,11 @@ public final class AppModel {
             let document: LyricsDocument
 
             if shouldLoadSavedOffset {
-                async let savedOffset = lyricsService.loadUserOffset(for: track)
+                let priorOffsetSave = offsetSaveTask
+                async let savedOffset: TimeInterval = {
+                    _ = await priorOffsetSave?.value
+                    return await lyricsService.loadUserOffset(for: track)
+                }()
                 async let selectedDoc = lyricsService.selectCandidate(candidate, for: track)
                 let (offset, selected) = try await (savedOffset, selectedDoc)
                 loadedOffset = offset
@@ -592,10 +901,111 @@ public final class AppModel {
     }
 
     private func persistUserOffset(_ offset: TimeInterval, for track: Track) {
+        if let existing = pendingOffsetSave, existing.track.cacheKey != track.cacheKey {
+            flushPendingOffsetSave()
+        }
+        pendingOffsetSave = PendingOffsetSave(offset: offset, track: track)
+        offsetDebounceTask?.cancel()
+        let delay = offsetSaveDebounceNanoseconds
+        offsetDebounceTask = Task { [weak self] in
+            if delay > 0 {
+                try? await Task.sleep(nanoseconds: delay)
+            }
+            guard !Task.isCancelled else { return }
+            self?.flushPendingOffsetSave()
+        }
+    }
+
+    public func flushPendingOffsetSave() {
+        offsetDebounceTask?.cancel()
+        offsetDebounceTask = nil
+        guard let pending = pendingOffsetSave else { return }
+        pendingOffsetSave = nil
         let previousTask = offsetSaveTask
         offsetSaveTask = Task { [lyricsService] in
             _ = await previousTask?.value
-            await lyricsService.saveUserOffset(offset, for: track)
+            await lyricsService.saveUserOffset(pending.offset, for: pending.track)
+        }
+    }
+
+    @discardableResult
+    public func importLocalLRC(from fileURL: URL) async -> Bool {
+        guard let track = snapshot.track, track.isMusicTrack else {
+            return false
+        }
+
+        let expectedTrackKey = track.cacheKey
+        let capturedOffsetRevision = offsetRevision
+        let shouldLoadSavedOffset = !hasResolvedOffsetForActiveTrack
+
+        let didAccess = fileURL.startAccessingSecurityScopedResource()
+        defer {
+            if didAccess {
+                fileURL.stopAccessingSecurityScopedResource()
+            }
+        }
+
+        do {
+            let data = try Data(contentsOf: fileURL)
+            let rawText = LRCParser.decodeText(from: data)
+            let doc = try await lyricsService.importLocalLRC(rawText, for: track)
+            guard activeTrackKey == expectedTrackKey else {
+                return false
+            }
+
+            lyricsTask?.cancel()
+            lyricsTask = nil
+
+            if shouldLoadSavedOffset {
+                _ = await offsetSaveTask?.value
+                let savedOffset = await lyricsService.loadUserOffset(for: track)
+                guard activeTrackKey == expectedTrackKey else {
+                    return false
+                }
+                if offsetRevision == capturedOffsetRevision {
+                    userOffset = savedOffset
+                    hasResolvedOffsetForActiveTrack = true
+                }
+            }
+
+            isShowingOfflineFallback = false
+            lyricsState = .loaded(doc, fromCache: false)
+            recomputeCurrentFrame(force: true)
+            await refreshCacheCount()
+            showHUDToast(symbolName: "doc.text.fill", text: L10n.FullLyrics.importedToast)
+            return true
+        } catch {
+            Self.logger.error("Failed to import local LRC from \(fileURL.path, privacy: .public): \(error.localizedDescription, privacy: .public)")
+            showHUDToast(symbolName: "exclamationmark.triangle.fill", text: L10n.FullLyrics.importFailed)
+            return false
+        }
+    }
+
+    @discardableResult
+    public func exportCurrentLRC(to destinationURL: URL) -> Bool {
+        guard let document = lyricsState.document, !document.lines.isEmpty else {
+            return false
+        }
+        let lrcText = lyricsService.exportLRC(document)
+        guard !lrcText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            return false
+        }
+
+        let didAccess = destinationURL.startAccessingSecurityScopedResource()
+        defer {
+            if didAccess {
+                destinationURL.stopAccessingSecurityScopedResource()
+            }
+        }
+
+        do {
+            try Data(lrcText.utf8).write(to: destinationURL, options: .atomic)
+            showHUDToast(symbolName: "square.and.arrow.up", text: L10n.FullLyrics.exportedToast)
+            return true
+        } catch {
+            Self.logger.error("Failed to export LRC to \(destinationURL.path, privacy: .public): \(error.localizedDescription, privacy: .public)")
+            showHUDToast(symbolName: "exclamationmark.triangle.fill", text: L10n.FullLyrics.exportFailed)
+            return false
         }
     }
 
@@ -620,6 +1030,19 @@ public final class AppModel {
 
     public func openSettingsWindow() {
         onOpenSettings?()
+    }
+
+    public func openFullLyricsWindow() {
+        onOpenFullLyrics?()
+    }
+
+    public func openOnboardingWindow() {
+        onOpenOnboarding?()
+    }
+
+    public func completeOnboarding() {
+        settings.hasCompletedOnboarding = true
+        flushPendingSettingsSave()
     }
 
     public func increaseFontSize(by step: Double = 2) {
@@ -734,12 +1157,18 @@ public final class AppModel {
             lastBridgeError = message
         case .snapshot(let newSnapshot):
             let previousTrackKey = activeTrackKey
+            let nextTrackKey = newSnapshot.track?.cacheKey
+            if nextTrackKey != previousTrackKey {
+                flushPendingOffsetSave()
+            }
+
             snapshot = newSnapshot
             positionEstimator.update(with: newSnapshot, at: now())
 
             if !isBaseOverlayVisible && isOptionKeyPressed {
                 isOptionKeyPressed = false
             }
+            clearCursorDodgingIfNeeded()
 
             if let track = newSnapshot.track {
                 let newKey = track.cacheKey
@@ -801,11 +1230,13 @@ public final class AppModel {
         let capturedOffsetRevision = offsetRevision
         let shouldLoadSavedOffset = !hasResolvedOffsetForActiveTrack
         let expectedTrackKey = track.cacheKey
+        let priorOffsetSave = offsetSaveTask
 
         lyricsTask = Task { [weak self] in
             guard let self else { return }
 
             if shouldLoadSavedOffset {
+                _ = await priorOffsetSave?.value
                 let savedOffset = await self.lyricsService.loadUserOffset(for: track)
                 guard !Task.isCancelled, self.activeTrackKey == expectedTrackKey else { return }
                 if self.offsetRevision == capturedOffsetRevision {
@@ -859,7 +1290,7 @@ public final class AppModel {
         let nextFrame = LyricsSyncEngine.resolve(
             document: document,
             at: position,
-            userOffset: userOffset + LyricsSyncEngine.defaultDisplayLeadTime,
+            userOffset: effectiveLyricsOffset,
             trackDuration: snapshot.track?.duration ?? 0
         )
 
@@ -885,7 +1316,7 @@ public final class AppModel {
         stopRenderTimer()
 
         guard snapshot.status == .playing,
-              shouldDisplayOverlay,
+              shouldTrackLiveLyrics,
               lyricsState.document?.kind == .synced,
               let nextTransitionTime,
               let timeUntilTransition = positionEstimator.timeUntil(position: nextTransitionTime, from: currentTime)
@@ -915,12 +1346,34 @@ public final class AppModel {
         scheduledRenderTimerInterval = nil
     }
 
+    private func clearCursorDodgingIfNeeded() {
+        if isCursorDodging && (isInteractiveMode || !isBaseOverlayVisible) {
+            isCursorDodging = false
+        }
+    }
+
+    private static func computeShouldTrackLiveLyrics(
+        settings: AppSettings,
+        snapshot: PlaybackSnapshot,
+        isSettingsWindowOpen: Bool,
+        settingsForceOverlayPreview: Bool,
+        isFullLyricsWindowOpen: Bool
+    ) -> Bool {
+        computeBaseOverlayVisible(
+            settings: settings,
+            snapshot: snapshot,
+            isSettingsWindowOpen: isSettingsWindowOpen,
+            settingsForceOverlayPreview: settingsForceOverlayPreview
+        ) || settings.showInMenuBar || isFullLyricsWindowOpen
+    }
+
     private static func computeBaseOverlayVisible(
         settings: AppSettings,
         snapshot: PlaybackSnapshot,
-        isSettingsWindowOpen: Bool
+        isSettingsWindowOpen: Bool,
+        settingsForceOverlayPreview: Bool
     ) -> Bool {
-        if isSettingsWindowOpen {
+        if isSettingsWindowOpen && settingsForceOverlayPreview {
             return true
         }
         guard settings.isOverlayVisible else { return false }
