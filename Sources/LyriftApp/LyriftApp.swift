@@ -4,13 +4,19 @@ import SwiftUI
 
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate {
-    let model = AppModel(hotkeyService: CarbonGlobalHotkeyService())
+    let model: AppModel
     private var panelController: FloatingLyricsPanelController?
     private var settingsController: SettingsWindowController?
     private var menuBarLyricsController: MenuBarLyricsController?
     private var fullLyricsController: FullLyricsWindowController?
     private var onboardingController: OnboardingWindowController?
     private var localKeyMonitor: Any?
+
+    override init() {
+        let hotkeyService: any GlobalHotkeyControlling = CarbonGlobalHotkeyService()
+        self.model = AppModel(hotkeyService: hotkeyService)
+        super.init()
+    }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         // Keep Lyrift as a clean menu-bar accessory app even when run directly via `swift run`.

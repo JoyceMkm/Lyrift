@@ -360,7 +360,7 @@ public final class AppModel {
         offsetSaveDebounceNanoseconds: UInt64 = AppModel.defaultOffsetSaveDebounceNanoseconds,
         initialUpdateCheckDelayNanoseconds: UInt64 = AppModel.defaultInitialUpdateCheckDelayNanoseconds,
         periodicUpdateCheckIntervalNanoseconds: UInt64 = AppModel.defaultPeriodicUpdateCheckIntervalNanoseconds,
-        now: @escaping @Sendable () -> Date = PlaybackClock.now,
+        now: @escaping @Sendable () -> Date = { PlaybackClock.now() },
         currentVersionProvider: @escaping @Sendable () -> SemanticVersion = AppModel.defaultBundleVersion,
         updateTargetAppURL: URL = Bundle.main.bundleURL,
         terminateApp: @escaping @MainActor () -> Void = { NSApplication.shared.terminate(nil) },
