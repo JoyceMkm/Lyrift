@@ -8,6 +8,18 @@ on:
 permissions:
   contents: write
 
+# Optional secrets (each feature is skipped when its secrets are absent):
+#   LYRIFT_ED25519_PRIVATE_KEY        Base64 Ed25519 seed (scripts/ed25519-tool.swift generate). Signs the DMG
+#                                     and embeds the matching public key, so later updates are verified.
+#   CODESIGN_IDENTITY                 e.g. "Developer ID Application: Name (TEAMID)"; requires the two below.
+#   MACOS_CERTIFICATE_P12_BASE64      Base64 of the exported Developer ID .p12.
+#   MACOS_CERTIFICATE_PASSWORD        Password of that .p12.
+#   APPLE_ID, APPLE_TEAM_ID, APPLE_APP_SPECIFIC_PASSWORD
+#                                     Notarize and staple the app and the DMG (needs CODESIGN_IDENTITY).
+env:
+  HAS_SIGNING_CERT: ${{ secrets.MACOS_CERTIFICATE_P12_BASE64 != '' }}
+  HAS_CODESIGN_IDENTITY: ${{ secrets.CODESIGN_IDENTITY != '' }}
+
 jobs:
   release:
     name: Build & Publish macOS Release
@@ -20,7 +32,7 @@ jobs:
         run: swift --version
 
       - name: Run unit tests
-        run: swift test
+        run: swift test -Xswiftc -warnings-as-errors
 
       - name: Check existing GitHub Release
         id: check_release
@@ -29,31 +41,60 @@ jobs:
         run: |
           set -euo pipefail
           if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
-            RELEASE_EXISTS=true
-          else
-            EXISTING_TAGS="$(gh release list --limit 30 --json tagName --jq '.[].tagName')"
-            if grep -Fqx -- "$GITHUB_REF_NAME" <<< "$EXISTING_TAGS"; then
-              RELEASE_EXISTS=true
-            else
-              RELEASE_EXISTS=false
-            fi
-          fi
-
-          if [[ "$RELEASE_EXISTS" == "true" ]]; then
             echo "GitHub Release ${GITHUB_REF_NAME} already exists; skipping DMG build and release publish to avoid clobbering assets."
             echo "exists=true" >> "$GITHUB_OUTPUT"
           else
             echo "exists=false" >> "$GITHUB_OUTPUT"
           fi
 
+      - name: Validate signing configuration
+        if: steps.check_release.outputs.exists != 'true'
+        run: |
+          if [[ "$HAS_CODESIGN_IDENTITY" == "true" && "$HAS_SIGNING_CERT" != "true" ]]; then
+            echo "Error: CODESIGN_IDENTITY is set but MACOS_CERTIFICATE_P12_BASE64 is missing" >&2
+            exit 1
+          fi
+          if [[ "$HAS_SIGNING_CERT" == "true" && "$HAS_CODESIGN_IDENTITY" != "true" ]]; then
+            echo "Error: MACOS_CERTIFICATE_P12_BASE64 is set but CODESIGN_IDENTITY is missing" >&2
+            exit 1
+          fi
+
+      - name: Import Developer ID certificate
+        if: steps.check_release.outputs.exists != 'true' && env.HAS_SIGNING_CERT == 'true'
+        env:
+          MACOS_CERTIFICATE_P12_BASE64: ${{ secrets.MACOS_CERTIFICATE_P12_BASE64 }}
+          MACOS_CERTIFICATE_PASSWORD: ${{ secrets.MACOS_CERTIFICATE_PASSWORD }}
+        run: |
+          set -euo pipefail
+          KEYCHAIN="$RUNNER_TEMP/lyrift-signing.keychain-db"
+          KEYCHAIN_PASSWORD="$(uuidgen)"
+          CERT_PATH="$RUNNER_TEMP/developer-id.p12"
+          trap 'rm -f "$CERT_PATH"' EXIT
+          printf '%s' "$MACOS_CERTIFICATE_P12_BASE64" | base64 --decode > "$CERT_PATH"
+          security create-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN"
+          security set-keychain-settings -lut 21600 "$KEYCHAIN"
+          security unlock-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN"
+          security import "$CERT_PATH" -k "$KEYCHAIN" -P "$MACOS_CERTIFICATE_PASSWORD" -f pkcs12 -T /usr/bin/codesign
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KEYCHAIN_PASSWORD" "$KEYCHAIN" >/dev/null
+          # shellcheck disable=SC2046
+          security list-keychains -d user -s "$KEYCHAIN" $(security list-keychains -d user | tr -d '"')
+          security find-identity -v -p codesigning "$KEYCHAIN"
+
       - name: Build release DMG & checksums
         if: steps.check_release.outputs.exists != 'true'
         env:
           LYRIFT_ED25519_PRIVATE_KEY: ${{ secrets.LYRIFT_ED25519_PRIVATE_KEY }}
           CODESIGN_IDENTITY: ${{ secrets.CODESIGN_IDENTITY || '-' }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          APPLE_APP_SPECIFIC_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}
         run: |
           VERSION="${GITHUB_REF_NAME#v}"
           ./scripts/build-release.sh "$VERSION" arm64
+
+      - name: Remove signing keychain
+        if: always() && env.HAS_SIGNING_CERT == 'true'
+        run: security delete-keychain "$RUNNER_TEMP/lyrift-signing.keychain-db" || true
 
       - name: Publish GitHub Release
         if: steps.check_release.outputs.exists != 'true'
@@ -62,11 +103,6 @@ jobs:
         run: |
           set -euo pipefail
           if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
-            echo "GitHub Release ${GITHUB_REF_NAME} already exists; skipping publish to avoid clobbering assets."
-            exit 0
-          fi
-          EXISTING_TAGS="$(gh release list --limit 30 --json tagName --jq '.[].tagName')"
-          if grep -Fqx -- "$GITHUB_REF_NAME" <<< "$EXISTING_TAGS"; then
             echo "GitHub Release ${GITHUB_REF_NAME} already exists; skipping publish to avoid clobbering assets."
             exit 0
           fi

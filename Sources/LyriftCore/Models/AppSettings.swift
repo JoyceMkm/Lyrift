@@ -170,8 +170,13 @@ public enum LyricsStylePreset: String, Codable, CaseIterable, Sendable, Identifi
     case minimalFloat
     case warmVinyl
     case coolMist
+    case lightFrosted
 
     public var id: String { rawValue }
+
+    public var isLightAppearance: Bool {
+        self == .lightFrosted
+    }
 
     public var title: String {
         switch self {
@@ -180,6 +185,7 @@ public enum LyricsStylePreset: String, Codable, CaseIterable, Sendable, Identifi
         case .minimalFloat: return L10n.Presets.minimalFloatTitle
         case .warmVinyl: return L10n.Presets.warmVinylTitle
         case .coolMist: return L10n.Presets.coolMistTitle
+        case .lightFrosted: return L10n.Presets.lightFrostedTitle
         }
     }
 
@@ -190,12 +196,13 @@ public enum LyricsStylePreset: String, Codable, CaseIterable, Sendable, Identifi
         case .minimalFloat: return L10n.Presets.minimalFloatSubtitle
         case .warmVinyl: return L10n.Presets.warmVinylSubtitle
         case .coolMist: return L10n.Presets.coolMistSubtitle
+        case .lightFrosted: return L10n.Presets.lightFrostedSubtitle
         }
     }
 
     public var backdropStyle: BackdropStyle {
         switch self {
-        case .frostedGlass, .warmVinyl, .coolMist:
+        case .frostedGlass, .warmVinyl, .coolMist, .lightFrosted:
             return .frostedPill
         case .cinemaSubtitle, .minimalFloat:
             return .shadowTextOnly
@@ -208,12 +215,14 @@ public enum LyricsStylePreset: String, Codable, CaseIterable, Sendable, Identifi
             return .crispOutline
         case .frostedGlass, .minimalFloat, .warmVinyl, .coolMist:
             return .softShadow
+        case .lightFrosted:
+            return .none
         }
     }
 
     public var fontFamily: LyricsFontFamily {
         switch self {
-        case .frostedGlass, .coolMist:
+        case .frostedGlass, .coolMist, .lightFrosted:
             return .rounded
         case .cinemaSubtitle:
             return .system
@@ -226,7 +235,7 @@ public enum LyricsStylePreset: String, Codable, CaseIterable, Sendable, Identifi
 
     public var fontWeight: LyricsFontWeight {
         switch self {
-        case .frostedGlass, .cinemaSubtitle, .warmVinyl:
+        case .frostedGlass, .cinemaSubtitle, .warmVinyl, .lightFrosted:
             return .semibold
         case .minimalFloat, .coolMist:
             return .medium
@@ -240,6 +249,7 @@ public enum LyricsStylePreset: String, Codable, CaseIterable, Sendable, Identifi
         case .minimalFloat: return 23
         case .warmVinyl: return 25
         case .coolMist: return 24
+        case .lightFrosted: return 24
         }
     }
 
@@ -250,6 +260,7 @@ public enum LyricsStylePreset: String, Codable, CaseIterable, Sendable, Identifi
         case .minimalFloat: return 0.68
         case .warmVinyl: return 0.76
         case .coolMist: return 0.60
+        case .lightFrosted: return 0.78
         }
     }
 
@@ -263,6 +274,8 @@ public enum LyricsStylePreset: String, Codable, CaseIterable, Sendable, Identifi
             return RGBAColor(red: 1.0, green: 0.89, blue: 0.62, alpha: 1.0)
         case .coolMist:
             return RGBAColor(red: 0.88, green: 0.95, blue: 1.0, alpha: 1.0)
+        case .lightFrosted:
+            return RGBAColor(red: 0.11, green: 0.12, blue: 0.15, alpha: 0.96)
         }
     }
 
@@ -278,6 +291,8 @@ public enum LyricsStylePreset: String, Codable, CaseIterable, Sendable, Identifi
             return RGBAColor(red: 1.0, green: 0.94, blue: 0.80, alpha: 0.74)
         case .coolMist:
             return RGBAColor(red: 0.88, green: 0.95, blue: 1.0, alpha: 0.72)
+        case .lightFrosted:
+            return RGBAColor(red: 0.11, green: 0.12, blue: 0.15, alpha: 0.72)
         }
     }
 }
@@ -290,6 +305,12 @@ public struct AppSettings: Codable, Equatable, Sendable {
     public static let defaultBackdropOpacity: Double = 0.68
     public static let overlayWidthRange: ClosedRange<Double> = 420...1400
     public static let defaultOverlayWidth: Double = 780
+    public static let globalLyricsOffsetRange: ClosedRange<Double> = -5.0...5.0
+    public static let defaultGlobalLyricsOffset: Double = 0
+    public static let hoverFadeOpacityRange: ClosedRange<Double> = 0.05...0.60
+    public static let defaultHoverFadeOpacity: Double = 0.18
+    public static let menuBarLyricsMaxWidthRange: ClosedRange<Double> = 120...360
+    public static let defaultMenuBarLyricsMaxWidth: Double = 220
 
     private static func clamp(_ value: Double, to range: ClosedRange<Double>, fallback: Double) -> Double {
         guard !value.isNaN else { return fallback }
@@ -304,6 +325,15 @@ public struct AppSettings: Codable, Equatable, Sendable {
     public var backdropStyle: BackdropStyle
     public var textEffect: TextEffectStyle
     public var showTranslation: Bool
+    public var showRomanization: Bool
+    public var enableKaraokeHighlight: Bool
+    public var globalLyricsOffset: Double
+    public var fadeOnMouseHover: Bool
+    public var hoverFadeOpacity: Double
+    public var showInMenuBar: Bool
+    public var menuBarLyricsMaxWidth: Double
+    public var globalHotkeysEnabled: Bool
+    public var hasCompletedOnboarding: Bool
     public var fontFamily: LyricsFontFamily
     public var fontWeight: LyricsFontWeight
     public var fontSize: Double
@@ -331,7 +361,16 @@ public struct AppSettings: Codable, Equatable, Sendable {
         primaryColor: RGBAColor = .pureWhite,
         secondaryColor: RGBAColor = .softSecondary,
         providerPreference: ProviderPreference = .auto,
-        autoCheckUpdates: Bool = true
+        autoCheckUpdates: Bool = true,
+        showRomanization: Bool = false,
+        enableKaraokeHighlight: Bool = true,
+        globalLyricsOffset: Double = AppSettings.defaultGlobalLyricsOffset,
+        fadeOnMouseHover: Bool = true,
+        hoverFadeOpacity: Double = AppSettings.defaultHoverFadeOpacity,
+        showInMenuBar: Bool = false,
+        menuBarLyricsMaxWidth: Double = AppSettings.defaultMenuBarLyricsMaxWidth,
+        globalHotkeysEnabled: Bool = true,
+        hasCompletedOnboarding: Bool = false
     ) {
         self.isOverlayVisible = isOverlayVisible
         self.isClickThroughLocked = isClickThroughLocked
@@ -341,6 +380,15 @@ public struct AppSettings: Codable, Equatable, Sendable {
         self.backdropStyle = backdropStyle
         self.textEffect = textEffect
         self.showTranslation = showTranslation
+        self.showRomanization = showRomanization
+        self.enableKaraokeHighlight = enableKaraokeHighlight
+        self.globalLyricsOffset = Self.clamp(globalLyricsOffset, to: Self.globalLyricsOffsetRange, fallback: Self.defaultGlobalLyricsOffset)
+        self.fadeOnMouseHover = fadeOnMouseHover
+        self.hoverFadeOpacity = Self.clamp(hoverFadeOpacity, to: Self.hoverFadeOpacityRange, fallback: Self.defaultHoverFadeOpacity)
+        self.showInMenuBar = showInMenuBar
+        self.menuBarLyricsMaxWidth = Self.clamp(menuBarLyricsMaxWidth, to: Self.menuBarLyricsMaxWidthRange, fallback: Self.defaultMenuBarLyricsMaxWidth)
+        self.globalHotkeysEnabled = globalHotkeysEnabled
+        self.hasCompletedOnboarding = hasCompletedOnboarding
         self.fontFamily = fontFamily
         self.fontWeight = fontWeight
         self.fontSize = Self.clamp(fontSize, to: Self.minFontSize...Self.maxFontSize, fallback: Self.defaultFontSize)
@@ -381,6 +429,8 @@ public struct AppSettings: Codable, Equatable, Sendable {
         apply(preset: .frostedGlass)
         displayMode = .dualLine
         showTranslation = true
+        showRomanization = false
+        enableKaraokeHighlight = true
         maxOverlayWidth = Self.defaultOverlayWidth
     }
 
@@ -393,6 +443,15 @@ public struct AppSettings: Codable, Equatable, Sendable {
         case backdropStyle
         case textEffect
         case showTranslation
+        case showRomanization
+        case enableKaraokeHighlight
+        case globalLyricsOffset
+        case fadeOnMouseHover
+        case hoverFadeOpacity
+        case showInMenuBar
+        case menuBarLyricsMaxWidth
+        case globalHotkeysEnabled
+        case hasCompletedOnboarding
         case fontFamily
         case fontWeight
         case fontSize
@@ -417,6 +476,18 @@ public struct AppSettings: Codable, Equatable, Sendable {
         self.backdropStyle = (try? c.decodeIfPresent(BackdropStyle.self, forKey: .backdropStyle)) ?? defaults.backdropStyle
         self.textEffect = (try? c.decodeIfPresent(TextEffectStyle.self, forKey: .textEffect)) ?? defaults.textEffect
         self.showTranslation = (try? c.decodeIfPresent(Bool.self, forKey: .showTranslation)) ?? defaults.showTranslation
+        self.showRomanization = (try? c.decodeIfPresent(Bool.self, forKey: .showRomanization)) ?? defaults.showRomanization
+        self.enableKaraokeHighlight = (try? c.decodeIfPresent(Bool.self, forKey: .enableKaraokeHighlight)) ?? defaults.enableKaraokeHighlight
+        let rawGlobalOffset = (try? c.decodeIfPresent(Double.self, forKey: .globalLyricsOffset)) ?? defaults.globalLyricsOffset
+        self.globalLyricsOffset = Self.clamp(rawGlobalOffset, to: Self.globalLyricsOffsetRange, fallback: defaults.globalLyricsOffset)
+        self.fadeOnMouseHover = (try? c.decodeIfPresent(Bool.self, forKey: .fadeOnMouseHover)) ?? defaults.fadeOnMouseHover
+        let rawHoverFadeOpacity = (try? c.decodeIfPresent(Double.self, forKey: .hoverFadeOpacity)) ?? defaults.hoverFadeOpacity
+        self.hoverFadeOpacity = Self.clamp(rawHoverFadeOpacity, to: Self.hoverFadeOpacityRange, fallback: defaults.hoverFadeOpacity)
+        self.showInMenuBar = (try? c.decodeIfPresent(Bool.self, forKey: .showInMenuBar)) ?? defaults.showInMenuBar
+        let rawMenuBarMaxWidth = (try? c.decodeIfPresent(Double.self, forKey: .menuBarLyricsMaxWidth)) ?? defaults.menuBarLyricsMaxWidth
+        self.menuBarLyricsMaxWidth = Self.clamp(rawMenuBarMaxWidth, to: Self.menuBarLyricsMaxWidthRange, fallback: defaults.menuBarLyricsMaxWidth)
+        self.globalHotkeysEnabled = (try? c.decodeIfPresent(Bool.self, forKey: .globalHotkeysEnabled)) ?? defaults.globalHotkeysEnabled
+        self.hasCompletedOnboarding = (try? c.decodeIfPresent(Bool.self, forKey: .hasCompletedOnboarding)) ?? defaults.hasCompletedOnboarding
         self.fontFamily = (try? c.decodeIfPresent(LyricsFontFamily.self, forKey: .fontFamily)) ?? defaults.fontFamily
         self.fontWeight = (try? c.decodeIfPresent(LyricsFontWeight.self, forKey: .fontWeight)) ?? defaults.fontWeight
         let rawFontSize = (try? c.decodeIfPresent(Double.self, forKey: .fontSize)) ?? defaults.fontSize
@@ -449,6 +520,15 @@ public struct AppSettings: Codable, Equatable, Sendable {
         try c.encode(backdropStyle, forKey: .backdropStyle)
         try c.encode(textEffect, forKey: .textEffect)
         try c.encode(showTranslation, forKey: .showTranslation)
+        try c.encode(showRomanization, forKey: .showRomanization)
+        try c.encode(enableKaraokeHighlight, forKey: .enableKaraokeHighlight)
+        try c.encode(globalLyricsOffset, forKey: .globalLyricsOffset)
+        try c.encode(fadeOnMouseHover, forKey: .fadeOnMouseHover)
+        try c.encode(hoverFadeOpacity, forKey: .hoverFadeOpacity)
+        try c.encode(showInMenuBar, forKey: .showInMenuBar)
+        try c.encode(menuBarLyricsMaxWidth, forKey: .menuBarLyricsMaxWidth)
+        try c.encode(globalHotkeysEnabled, forKey: .globalHotkeysEnabled)
+        try c.encode(hasCompletedOnboarding, forKey: .hasCompletedOnboarding)
         try c.encode(fontFamily, forKey: .fontFamily)
         try c.encode(fontWeight, forKey: .fontWeight)
         try c.encode(fontSize, forKey: .fontSize)

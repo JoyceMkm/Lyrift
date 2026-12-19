@@ -104,8 +104,8 @@ final class LyricsSyncEngineTests: XCTestCase {
     }
 
     func testDriftResyncThreshold() {
-        XCTAssertFalse(LyricsSyncEngine.shouldResync(estimatedPosition: 10.0, measuredPosition: 10.2))
-        XCTAssertTrue(LyricsSyncEngine.shouldResync(estimatedPosition: 10.0, measuredPosition: 10.5))
+        XCTAssertFalse(LyricsSyncEngine.shouldResync(estimatedPosition: 10.0, measuredPosition: 10.1))
+        XCTAssertTrue(LyricsSyncEngine.shouldResync(estimatedPosition: 10.0, measuredPosition: 10.2))
         XCTAssertTrue(LyricsSyncEngine.shouldResync(estimatedPosition: 45.0, measuredPosition: 12.0))
     }
 

@@ -28,6 +28,8 @@ public struct Track: Codable, Equatable, Hashable, Sendable {
 
     private static let traditionalToSimplified = StringTransform("Traditional-Simplified")
 
+    private static let cacheKeyAllowedCharacters = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "-_"))
+
     private static let primaryArtistSeparators = [
         ",",
         ";",
@@ -63,18 +65,27 @@ public struct Track: Codable, Equatable, Hashable, Sendable {
 
     /// Returns `false` for non-music Spotify items such as advertisements and podcast episodes.
     public var isMusicTrack: Bool {
-        let lowercasedID = id.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        if lowercasedID.hasPrefix("spotify:ad:") || lowercasedID.hasPrefix("spotify:episode:") {
-            return false
-        }
-        return true
+        !isAdvertisement && !isPodcastEpisode
+    }
+
+    /// `true` for Spotify advertisement items (`spotify:ad:` URIs, case-insensitive).
+    public var isAdvertisement: Bool {
+        normalizedID.hasPrefix("spotify:ad:")
+    }
+
+    /// `true` for Spotify podcast episodes (`spotify:episode:` URIs, case-insensitive).
+    public var isPodcastEpisode: Bool {
+        normalizedID.hasPrefix("spotify:episode:")
+    }
+
+    private var normalizedID: String {
+        id.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
     }
 
     /// Legacy safe filename/key identifier kept for backward-compatible offset and cache migration.
     public var cacheKey: String {
         let raw = id.isEmpty ? "\(artist.lowercased())::\(name.lowercased())" : id
-        let allowed = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "-_"))
-        return raw.unicodeScalars.map { allowed.contains($0) ? Character($0) : "_" }.map(String.init).joined()
+        return raw.unicodeScalars.map { Self.cacheKeyAllowedCharacters.contains($0) ? Character($0) : "_" }.map(String.init).joined()
     }
 
     /// Fixed-length SHA-256 hex digest of the canonical track identifier.
@@ -152,6 +163,7 @@ public struct Track: Codable, Equatable, Hashable, Sendable {
 
         var candidates = rawBases
         for base in rawBases {
+            guard !base.utf8.allSatisfy({ $0 < 0x80 }) else { continue }
             if let simplified = base.applyingTransform(Self.traditionalToSimplified, reverse: false)?
                 .trimmingCharacters(in: .whitespacesAndNewlines),
                !simplified.isEmpty,

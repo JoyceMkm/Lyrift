@@ -34,6 +34,11 @@ public struct SyncedLyricsFrame: Equatable, Sendable {
 }
 
 public enum LyricsSyncEngine {
+    /// How far ahead of the playback position lyric lines are shown. Line changes animate in over
+    /// roughly a third of a second, so switching exactly on the timestamp makes the new line read
+    /// as late; a short lead lands the legible part of the transition on the sung word.
+    public static let defaultDisplayLeadTime: TimeInterval = 0.1
+
     /// Resolves the active lyric line and upcoming lyric line at `playbackPosition`.
     ///
     /// - Parameters:
@@ -125,7 +130,7 @@ public enum LyricsSyncEngine {
     public static func shouldResync(
         estimatedPosition: TimeInterval,
         measuredPosition: TimeInterval,
-        threshold: TimeInterval = 0.35
+        threshold: TimeInterval = 0.12
     ) -> Bool {
         abs(estimatedPosition - measuredPosition) >= threshold
     }

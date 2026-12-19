@@ -10,11 +10,29 @@ public enum PlaybackMonitorEvent: Equatable, Sendable {
 
 /// Hybrid Spotify playback monitor:
 /// 1. Reacts instantaneously to `com.spotify.client.PlaybackStateChanged` via `DistributedNotificationCenter`.
-/// 2. Tracks Spotify launch, termination, and foreground activation via `NSWorkspace`.
+///    The observer is registered with `.deliverImmediately`: AppKit suspends distributed notification
+///    delivery while an app is inactive, and a menu bar app is almost never active, so the default
+///    (coalescing) registration would only deliver a stale notification once the user opens the menu.
+/// 2. Tracks Spotify launch, termination, foreground activation, and system/display wake via `NSWorkspace`.
 /// 3. Periodically performs adaptive low-power drift / seek correction via `SpotifyBridgeProtocol`
-///    using coalesced `ContinuousClock` sleeps.
+///    using coalesced `ContinuousClock` sleeps, and silently probes Automation permission recovery
+///    without triggering TCC prompts.
 public final class SpotifyPlaybackMonitor: @unchecked Sendable {
     public static let playbackStateNotification = Notification.Name("com.spotify.client.PlaybackStateChanged")
+
+    /// Measured positions that differ from the interpolated estimate by at least this much (plus the
+    /// measurement's own round-trip uncertainty) are emitted as a fresh snapshot.
+    ///
+    /// Kept small on purpose: right after a track change, seek or resume, Spotify reports a stalled
+    /// position for about half a second and then catches up, so an anchor taken in that window is
+    /// tens of milliseconds off. Measured on device, such an anchor left lyrics ~40ms late for a whole
+    /// song under the old 0.12s threshold. The display estimator absorbs small corrections invisibly
+    /// (forward: imperceptible jump; backward: slewed), and the uncertainty term keeps timestamp noise
+    /// from triggering emissions, so the next regular poll can safely fix such an anchor.
+    public static let driftResyncThreshold: TimeInterval = 0.025
+    /// Upper bound on how much a slow measurement may widen the drift threshold, so a busy Spotify
+    /// cannot hide real drift or a short seek behind its own reply latency.
+    static let maximumUncertaintyAllowance: TimeInterval = 0.1
 
     struct PollSchedule: Equatable, Sendable {
         let intervalNanoseconds: UInt64
@@ -47,8 +65,8 @@ public final class SpotifyPlaybackMonitor: @unchecked Sendable {
                 toleranceNanoseconds: 150_000_000      // 150ms coalescing tolerance
             ),
             playingBackground: PollSchedule(
-                intervalNanoseconds: 8_000_000_000,    // 8s low-power drift check while Spotify is in background
-                toleranceNanoseconds: 500_000_000      // 500ms coalescing tolerance
+                intervalNanoseconds: 3_000_000_000,    // 3s drift/seek check while Spotify is in background
+                toleranceNanoseconds: 300_000_000      // 300ms coalescing tolerance
             ),
             pausedOrStopped: PollSchedule(
                 intervalNanoseconds: 10_000_000_000,   // 10s when paused/stopped (DistributedNotification wakes on play)
@@ -69,6 +87,8 @@ public final class SpotifyPlaybackMonitor: @unchecked Sendable {
         var launchObserver: NSObjectProtocol?
         var terminateObserver: NSObjectProtocol?
         var activateObserver: NSObjectProtocol?
+        var wakeObserver: NSObjectProtocol?
+        var screenWakeObserver: NSObjectProtocol?
         var syncTask: Task<Void, Never>?
         var activeSleepTask: Task<Void, Never>?
         var activeSleepID: UInt64 = 0
@@ -99,6 +119,8 @@ public final class SpotifyPlaybackMonitor: @unchecked Sendable {
         let launchObserver: NSObjectProtocol?
         let terminateObserver: NSObjectProtocol?
         let activateObserver: NSObjectProtocol?
+        let wakeObserver: NSObjectProtocol?
+        let screenWakeObserver: NSObjectProtocol?
         let continuation: AsyncStream<PlaybackMonitorEvent>.Continuation?
     }
 
@@ -109,6 +131,7 @@ public final class SpotifyPlaybackMonitor: @unchecked Sendable {
     private let boostDuration: TimeInterval
     private let quickConfirmDelayNanoseconds: UInt64
     private let notificationConfirmDelayNanoseconds: UInt64
+    private let trackStartFollowUpConfirmDelayNanoseconds: UInt64
     private let launchConfirmDelayNanoseconds: UInt64
     private let workspaceSpotifyMatcher: @Sendable (Notification) -> Bool
     private let initialIsSpotifyFrontmost: @Sendable () -> Bool
@@ -117,7 +140,7 @@ public final class SpotifyPlaybackMonitor: @unchecked Sendable {
     private let lock = NSLock()
     private var state = MutableState()
 
-    public convenience init(bridge: any SpotifyBridgeProtocol = AppleScriptSpotifyBridge()) {
+    public convenience init(bridge: any SpotifyBridgeProtocol = AppleEventSpotifyBridge()) {
         self.init(
             bridge: bridge,
             distributedCenter: DistributedNotificationCenter.default(),
@@ -126,6 +149,7 @@ public final class SpotifyPlaybackMonitor: @unchecked Sendable {
             boostDuration: 6.0,
             quickConfirmDelayNanoseconds: 180_000_000,
             notificationConfirmDelayNanoseconds: 200_000_000,
+            trackStartFollowUpConfirmDelayNanoseconds: 700_000_000,
             launchConfirmDelayNanoseconds: 600_000_000,
             workspaceSpotifyMatcher: Self.isSpotifyWorkspaceNotification,
             initialIsSpotifyFrontmost: Self.defaultIsSpotifyFrontmost
@@ -140,10 +164,11 @@ public final class SpotifyPlaybackMonitor: @unchecked Sendable {
         boostDuration: TimeInterval = 6.0,
         quickConfirmDelayNanoseconds: UInt64 = 180_000_000,
         notificationConfirmDelayNanoseconds: UInt64 = 200_000_000,
+        trackStartFollowUpConfirmDelayNanoseconds: UInt64 = 700_000_000,
         launchConfirmDelayNanoseconds: UInt64 = 600_000_000,
         workspaceSpotifyMatcher: @escaping @Sendable (Notification) -> Bool = SpotifyPlaybackMonitor.isSpotifyWorkspaceNotification,
         initialIsSpotifyFrontmost: @escaping @Sendable () -> Bool = SpotifyPlaybackMonitor.defaultIsSpotifyFrontmost,
-        nowProvider: @escaping @Sendable () -> Date = Date.init
+        nowProvider: @escaping @Sendable () -> Date = PlaybackClock.now
     ) {
         self.bridge = bridge
         self.distributedCenter = distributedCenter
@@ -152,6 +177,7 @@ public final class SpotifyPlaybackMonitor: @unchecked Sendable {
         self.boostDuration = boostDuration
         self.quickConfirmDelayNanoseconds = quickConfirmDelayNanoseconds
         self.notificationConfirmDelayNanoseconds = notificationConfirmDelayNanoseconds
+        self.trackStartFollowUpConfirmDelayNanoseconds = trackStartFollowUpConfirmDelayNanoseconds
         self.launchConfirmDelayNanoseconds = launchConfirmDelayNanoseconds
         self.workspaceSpotifyMatcher = workspaceSpotifyMatcher
         self.initialIsSpotifyFrontmost = initialIsSpotifyFrontmost
@@ -190,56 +216,34 @@ public final class SpotifyPlaybackMonitor: @unchecked Sendable {
         try await performControlCommand { try await bridge.previousTrack() }
     }
 
+    public func seek(to position: TimeInterval) async throws {
+        let clamped = position.isFinite ? max(0, position) : 0
+        try await performControlCommand { try await bridge.seek(to: clamped) }
+    }
+
     private func performControlCommand(_ operation: () async throws -> Void) async throws {
         do {
             try await operation()
 
             let now = nowProvider()
-            let (cont, eventsToEmit, sleepToCancel) = lock.withLock { () -> (
-                AsyncStream<PlaybackMonitorEvent>.Continuation?,
-                [PlaybackMonitorEvent],
-                Task<Void, Never>?
-            ) in
-                var toEmit: [PlaybackMonitorEvent] = []
-                if state.isPermissionDenied {
-                    state.isPermissionDenied = false
-                    state.lastEmittedError = nil
-                    toEmit.append(.permissionRestored)
-                } else if state.lastEmittedError != nil {
-                    state.lastEmittedError = nil
-                    toEmit.append(.bridgeError(nil))
-                }
+            mutateState(now: now) { events in
+                clearReportedErrorLocked(into: &events)
                 extendBoostLocked(at: now)
-                let sleepTask = wakePollLoopIfScheduleChangedLocked(now: now)
-                return (state.continuation, toEmit, sleepTask)
             }
-            sleepToCancel?.cancel()
-            for event in eventsToEmit {
-                cont?.yield(event)
-            }
-
             scheduleQuickConfirmation()
         } catch SpotifyBridgeError.automationPermissionDenied {
-            let now = nowProvider()
-            let (cont, sleepToCancel) = lock.withLock { () -> (
-                AsyncStream<PlaybackMonitorEvent>.Continuation?,
-                Task<Void, Never>?
-            ) in
+            mutateState(now: nowProvider()) { events in
                 state.isPermissionDenied = true
                 state.lastEmittedError = nil
-                let sleepTask = wakePollLoopIfScheduleChangedLocked(now: now)
-                return (state.continuation, sleepTask)
+                events.append(.permissionDenied)
             }
-            sleepToCancel?.cancel()
-            cont?.yield(.permissionDenied)
             throw SpotifyBridgeError.automationPermissionDenied
         } catch {
             let message = error.localizedDescription
-            let cont = lock.withLock { () -> AsyncStream<PlaybackMonitorEvent>.Continuation? in
+            mutateState(now: nowProvider(), reconcilesSchedule: false) { events in
                 state.lastEmittedError = message
-                return state.continuation
+                events.append(.bridgeError(message))
             }
-            cont?.yield(.bridgeError(message))
             throw error
         }
     }
@@ -262,11 +266,7 @@ public final class SpotifyPlaybackMonitor: @unchecked Sendable {
             return state.sessionID
         }
 
-        let distObs = distributedCenter.addObserver(
-            forName: Self.playbackStateNotification,
-            object: nil,
-            queue: nil
-        ) { [weak self] notification in
+        let distObs = Self.addPlaybackStateObserver(to: distributedCenter) { [weak self] notification in
             self?.handleDistributedNotification(notification)
         }
 
@@ -276,6 +276,7 @@ public final class SpotifyPlaybackMonitor: @unchecked Sendable {
             queue: nil
         ) { [weak self] notification in
             guard let self, self.workspaceSpotifyMatcher(notification) else { return }
+            self.bridge.invalidateProcessCache()
             self.scheduleQuickConfirmation(delayNanoseconds: self.launchConfirmDelayNanoseconds)
         }
 
@@ -296,6 +297,22 @@ public final class SpotifyPlaybackMonitor: @unchecked Sendable {
             self?.handleApplicationActivated(notification)
         }
 
+        let wakeObs = workspaceCenter.addObserver(
+            forName: NSWorkspace.didWakeNotification,
+            object: nil,
+            queue: nil
+        ) { [weak self] _ in
+            self?.handleSystemWake()
+        }
+
+        let screenWakeObs = workspaceCenter.addObserver(
+            forName: NSWorkspace.screensDidWakeNotification,
+            object: nil,
+            queue: nil
+        ) { [weak self] _ in
+            self?.handleSystemWake()
+        }
+
         let sync = Task { [weak self] in
             guard let self else { return }
             await self.pollBridge(forceEmit: true)
@@ -305,7 +322,14 @@ public final class SpotifyPlaybackMonitor: @unchecked Sendable {
                 switch outcome {
                 case .elapsed:
                     if Task.isCancelled { break }
-                    await self.pollBridge(forceEmit: false)
+                    let isPermissionDenied = self.lock.withLock { self.state.isPermissionDenied }
+                    if isPermissionDenied {
+                        if self.bridge.checkAutomationPermissionSilently() == true {
+                            await self.pollBridge(forceEmit: true)
+                        }
+                    } else {
+                        await self.pollBridge(forceEmit: false)
+                    }
                 case .rescheduled:
                     continue
                 case .cancelled:
@@ -322,6 +346,8 @@ public final class SpotifyPlaybackMonitor: @unchecked Sendable {
             state.launchObserver = launchObs
             state.terminateObserver = terminateObs
             state.activateObserver = activateObs
+            state.wakeObserver = wakeObs
+            state.screenWakeObserver = screenWakeObs
             state.syncTask = sync
             return true
         }
@@ -332,6 +358,8 @@ public final class SpotifyPlaybackMonitor: @unchecked Sendable {
             workspaceCenter.removeObserver(launchObs)
             workspaceCenter.removeObserver(terminateObs)
             workspaceCenter.removeObserver(activateObs)
+            workspaceCenter.removeObserver(wakeObs)
+            workspaceCenter.removeObserver(screenWakeObs)
         }
 
         return mySession
@@ -356,6 +384,8 @@ public final class SpotifyPlaybackMonitor: @unchecked Sendable {
                 launchObserver: state.launchObserver,
                 terminateObserver: state.terminateObserver,
                 activateObserver: state.activateObserver,
+                wakeObserver: state.wakeObserver,
+                screenWakeObserver: state.screenWakeObserver,
                 continuation: state.continuation
             )
             state.syncTask = nil
@@ -369,6 +399,8 @@ public final class SpotifyPlaybackMonitor: @unchecked Sendable {
             state.launchObserver = nil
             state.terminateObserver = nil
             state.activateObserver = nil
+            state.wakeObserver = nil
+            state.screenWakeObserver = nil
             state.continuation = nil
             state.isSpotifyFrontmost = false
             state.boostUntil = nil
@@ -394,19 +426,20 @@ public final class SpotifyPlaybackMonitor: @unchecked Sendable {
         if let observer = resources.activateObserver {
             workspaceCenter.removeObserver(observer)
         }
+        if let observer = resources.wakeObserver {
+            workspaceCenter.removeObserver(observer)
+        }
+        if let observer = resources.screenWakeObserver {
+            workspaceCenter.removeObserver(observer)
+        }
 
         resources.continuation?.finish()
     }
 
     private func handleSpotifyTerminated() {
-        let now = nowProvider()
-        let (cont, eventsToEmit, oldConfirm, sleepToCancel) = lock.withLock { () -> (
-            AsyncStream<PlaybackMonitorEvent>.Continuation?,
-            [PlaybackMonitorEvent],
-            Task<Void, Never>?,
-            Task<Void, Never>?
-        ) in
-            guard state.continuation != nil else { return (nil, [], nil, nil) }
+        bridge.invalidateProcessCache()
+        let staleConfirmation = mutateState(now: nowProvider()) { events -> Task<Void, Never>? in
+            guard state.continuation != nil else { return nil }
 
             state.stateGeneration &+= 1
             let confirmTask = state.pendingConfirmTask
@@ -414,21 +447,48 @@ public final class SpotifyPlaybackMonitor: @unchecked Sendable {
             state.isSpotifyFrontmost = false
             state.boostUntil = nil
 
-            var toEmit: [PlaybackMonitorEvent] = []
             if state.lastEmittedError != nil {
                 state.lastEmittedError = nil
-                toEmit.append(.bridgeError(nil))
+                events.append(.bridgeError(nil))
             }
             state.latestSnapshot = .idle
-            toEmit.append(.snapshot(.idle))
-            let sleepTask = wakePollLoopIfScheduleChangedLocked(now: now)
-            return (state.continuation, toEmit, confirmTask, sleepTask)
+            events.append(.snapshot(.idle))
+            return confirmTask
         }
+        staleConfirmation?.cancel()
+    }
 
-        oldConfirm?.cancel()
-        sleepToCancel?.cancel()
-        for event in eventsToEmit {
-            cont?.yield(event)
+    private func handleSystemWake() {
+        let now = nowProvider()
+        let wakePlan = mutateState(now: now) { _ -> (isActive: Bool, isPermissionDenied: Bool, staleConfirm: Task<Void, Never>?) in
+            guard state.continuation != nil else {
+                return (false, false, nil)
+            }
+            let confirmTask = state.pendingConfirmTask
+            state.pendingConfirmTask = nil
+            let denied = state.isPermissionDenied
+            if !denied {
+                state.stateGeneration &+= 1
+                if state.latestSnapshot.isSpotifyRunning && state.latestSnapshot.status == .playing {
+                    extendBoostLocked(at: now)
+                }
+            }
+            return (true, denied, confirmTask)
+        }
+        wakePlan.staleConfirm?.cancel()
+        guard wakePlan.isActive else { return }
+
+        bridge.invalidateProcessCache()
+
+        Task { [weak self] in
+            guard let self else { return }
+            if wakePlan.isPermissionDenied {
+                if self.bridge.checkAutomationPermissionSilently() == true {
+                    await self.pollBridge(forceEmit: true)
+                }
+                return
+            }
+            await self.pollBridge(forceEmit: true)
         }
     }
 
@@ -436,38 +496,40 @@ public final class SpotifyPlaybackMonitor: @unchecked Sendable {
         let isNowSpotify = workspaceSpotifyMatcher(notification)
         let now = nowProvider()
 
-        let (shouldConfirm, sleepToCancel) = lock.withLock { () -> (Bool, Task<Void, Never>?) in
+        let activationPlan = mutateState(now: now) { _ -> (shouldConfirm: Bool, shouldProbePermission: Bool) in
             guard state.continuation != nil else {
-                return (false, nil)
+                return (false, false)
             }
 
-            let wasFrontmost = state.isSpotifyFrontmost
-            guard wasFrontmost != isNowSpotify else {
-                return (false, nil)
+            if state.isPermissionDenied {
+                state.isSpotifyFrontmost = isNowSpotify
+                return (false, isNowSpotify)
+            }
+
+            guard state.isSpotifyFrontmost != isNowSpotify else {
+                return (false, false)
             }
 
             state.isSpotifyFrontmost = isNowSpotify
             let isPlaying = state.latestSnapshot.isSpotifyRunning && state.latestSnapshot.status == .playing
 
-            if isNowSpotify {
-                // Background -> Frontmost: start boost window; if playing, confirm promptly
-                // and wake any long background sleep to switch immediately to playingActive.
+            // Background -> Frontmost: start a boost window so the poll loop switches to playingActive
+            // immediately. Frontmost -> Background: if playing, briefly boost so a scrub right before
+            // Cmd-Tabbing away is caught. Either way, confirm the position once while playing.
+            if isNowSpotify || isPlaying {
                 extendBoostLocked(at: now)
-                let sleepTask = wakePollLoopIfScheduleChangedLocked(now: now)
-                return (isPlaying && !state.isPermissionDenied, sleepTask)
-            } else {
-                // Frontmost -> Background: if playing, briefly boost + confirm position once
-                // so a scrub right before Cmd-Tabbing away is caught immediately.
-                if isPlaying {
-                    extendBoostLocked(at: now)
-                }
-                let sleepTask = wakePollLoopIfScheduleChangedLocked(now: now)
-                return (isPlaying && !state.isPermissionDenied, sleepTask)
             }
+            return (isPlaying, false)
         }
 
-        sleepToCancel?.cancel()
-        if shouldConfirm {
+        if activationPlan.shouldProbePermission {
+            Task { [weak self] in
+                guard let self else { return }
+                if self.bridge.checkAutomationPermissionSilently() == true {
+                    await self.pollBridge(forceEmit: true)
+                }
+            }
+        } else if activationPlan.shouldConfirm {
             scheduleQuickConfirmation()
         }
     }
@@ -491,14 +553,15 @@ public final class SpotifyPlaybackMonitor: @unchecked Sendable {
         let rawDuration = (userInfo["Duration"] as? NSNumber)?.doubleValue ?? 0
         let positionNumber = userInfo["Playback Position"] as? NSNumber
 
-        let (cont, snapshot, shouldConfirm, sleepToCancel) = lock.withLock { () -> (
-            AsyncStream<PlaybackMonitorEvent>.Continuation?,
-            PlaybackSnapshot,
-            Bool,
-            Task<Void, Never>?
-        ) in
+        enum NotificationConfirmPlan {
+            case none
+            case single
+            case trackStartDual
+        }
+
+        let confirmPlan = mutateState(now: now) { events -> NotificationConfirmPlan in
             guard state.continuation != nil else {
-                return (nil, .idle, false, nil)
+                return .none
             }
 
             state.stateGeneration &+= 1
@@ -512,8 +575,8 @@ public final class SpotifyPlaybackMonitor: @unchecked Sendable {
                     isSpotifyRunning: true
                 )
                 state.latestSnapshot = stopped
-                let sleepTask = wakePollLoopIfScheduleChangedLocked(now: now)
-                return (state.continuation, stopped, false, sleepTask)
+                events.append(.snapshot(stopped))
+                return .none
             }
 
             let previous = state.latestSnapshot
@@ -526,7 +589,7 @@ public final class SpotifyPlaybackMonitor: @unchecked Sendable {
                 position = 0
             }
 
-            let durationSeconds = AppleScriptSpotifyBridge.normalizeDuration(rawDuration, position: position)
+            let durationSeconds = AppleEventSpotifyBridge.normalizeDuration(rawDuration, position: position)
             let track = Track(
                 id: trackID,
                 name: name,
@@ -544,22 +607,31 @@ public final class SpotifyPlaybackMonitor: @unchecked Sendable {
             )
             state.latestSnapshot = updated
             extendBoostLocked(at: now)
-            let sleepTask = wakePollLoopIfScheduleChangedLocked(now: now)
-            return (state.continuation, updated, true, sleepTask)
+            events.append(.snapshot(updated))
+            return (status == .playing && position < 0.5) ? .trackStartDual : .single
         }
 
-        sleepToCancel?.cancel()
-        guard let cont else { return }
-        cont.yield(.snapshot(snapshot))
-
-        if shouldConfirm {
+        switch confirmPlan {
+        case .none:
+            break
+        case .single:
             // Confirm exact playback position shortly after a notification event.
             scheduleQuickConfirmation(delayNanoseconds: notificationConfirmDelayNanoseconds)
+        case .trackStartDual:
+            // New track start: confirm at 200ms and again at 700ms so Spotify's ~500ms initial
+            // position stall is re-anchored immediately instead of waiting for a regular poll.
+            scheduleQuickConfirmation(
+                delayNanoseconds: notificationConfirmDelayNanoseconds,
+                followUpDelayNanoseconds: trackStartFollowUpConfirmDelayNanoseconds
+            )
         }
     }
 
-    private func scheduleQuickConfirmation(delayNanoseconds: UInt64? = nil) {
-        let delay = delayNanoseconds ?? quickConfirmDelayNanoseconds
+    private func scheduleQuickConfirmation(
+        delayNanoseconds: UInt64? = nil,
+        followUpDelayNanoseconds: UInt64? = nil
+    ) {
+        let firstDelay = delayNanoseconds ?? quickConfirmDelayNanoseconds
         let session: UInt64? = lock.withLock {
             guard state.continuation != nil else { return nil }
             return state.sessionID
@@ -567,14 +639,32 @@ public final class SpotifyPlaybackMonitor: @unchecked Sendable {
         guard let session else { return }
 
         let newTask = Task { [weak self] in
-            if delay > 0 {
-                try? await ContinuousClock().sleep(
-                    for: .nanoseconds(delay),
+            let clock = ContinuousClock()
+            let startInstant = clock.now
+            if firstDelay > 0 {
+                try? await clock.sleep(
+                    for: .nanoseconds(firstDelay),
                     tolerance: .nanoseconds(0)
                 )
             }
             guard !Task.isCancelled else { return }
             await self?.pollBridge(forceEmit: false)
+
+            if let followUpDelay = followUpDelayNanoseconds, followUpDelay > firstDelay {
+                guard let self, !Task.isCancelled else { return }
+                let stillPlaying = self.lock.withLock { self.state.latestSnapshot.status == .playing }
+                guard stillPlaying else { return }
+
+                let followUpDeadline = startInstant.advanced(by: .nanoseconds(followUpDelay))
+                if clock.now < followUpDeadline {
+                    try? await clock.sleep(
+                        until: followUpDeadline,
+                        tolerance: .nanoseconds(0)
+                    )
+                }
+                guard !Task.isCancelled else { return }
+                await self.pollBridge(forceEmit: false)
+            }
         }
 
         let taskToCancel: Task<Void, Never>? = lock.withLock {
@@ -668,65 +758,27 @@ public final class SpotifyPlaybackMonitor: @unchecked Sendable {
         guard !Task.isCancelled else { return }
 
         guard bridge.isSpotifyRunning() else {
-            let now = nowProvider()
-            let (cont, eventsToEmit, sleepToCancel) = lock.withLock { () -> (
-                AsyncStream<PlaybackMonitorEvent>.Continuation?,
-                [PlaybackMonitorEvent],
-                Task<Void, Never>?
-            ) in
-                guard state.sessionID == startSession, state.stateGeneration == startGen else {
-                    return (nil, [], nil)
-                }
-                var toEmit: [PlaybackMonitorEvent] = []
-                if state.lastEmittedError != nil {
-                    state.lastEmittedError = nil
-                    toEmit.append(.bridgeError(nil))
-                }
-                if state.inFlightPollForceEmit || state.latestSnapshot.isSpotifyRunning {
-                    state.latestSnapshot = .idle
-                    state.isSpotifyFrontmost = false
-                    state.boostUntil = nil
-                    toEmit.append(.snapshot(.idle))
-                }
-                let sleepTask = wakePollLoopIfScheduleChangedLocked(now: now)
-                return (state.continuation, toEmit, sleepTask)
-            }
-            sleepToCancel?.cancel()
-            for event in eventsToEmit {
-                cont?.yield(event)
+            mutateState(now: nowProvider()) { events in
+                guard state.sessionID == startSession, state.stateGeneration == startGen else { return }
+                markSpotifyNotRunningLocked(into: &events)
             }
             return
         }
 
+        let lastTrack: Track? = lock.withLock {
+            state.latestSnapshot.isSpotifyRunning ? state.latestSnapshot.track : nil
+        }
+
         do {
-            let measured = try await bridge.fetchSnapshot()
+            let measured = try await bridge.fetchSnapshot(lastKnownTrack: lastTrack)
             guard !Task.isCancelled else { return }
 
-            let now = nowProvider()
-            let (cont, eventsToEmit, sleepToCancel) = lock.withLock { () -> (
-                AsyncStream<PlaybackMonitorEvent>.Continuation?,
-                [PlaybackMonitorEvent],
-                Task<Void, Never>?
-            ) in
-                guard state.sessionID == startSession else {
-                    return (nil, [], nil)
-                }
-
-                var toEmit: [PlaybackMonitorEvent] = []
-                if state.isPermissionDenied {
-                    state.isPermissionDenied = false
-                    state.lastEmittedError = nil
-                    toEmit.append(.permissionRestored)
-                } else if state.lastEmittedError != nil {
-                    state.lastEmittedError = nil
-                    toEmit.append(.bridgeError(nil))
-                }
+            let shouldScheduleTrackStartFollowUp = mutateState(now: nowProvider()) { events -> Bool in
+                guard state.sessionID == startSession else { return false }
+                clearReportedErrorLocked(into: &events)
 
                 // Discard stale poll snapshot if a newer notification or termination occurred while polling.
-                guard state.stateGeneration == startGen else {
-                    let sleepTask = wakePollLoopIfScheduleChangedLocked(now: now)
-                    return (state.continuation, toEmit, sleepTask)
-                }
+                guard state.stateGeneration == startGen else { return false }
 
                 let previous = state.latestSnapshot
                 let trackChanged = previous.track?.id != measured.track?.id
@@ -739,7 +791,8 @@ public final class SpotifyPlaybackMonitor: @unchecked Sendable {
                 let drifted = LyricsSyncEngine.shouldResync(
                     estimatedPosition: estimatedNow,
                     measuredPosition: measured.position,
-                    threshold: 0.35
+                    threshold: Self.driftResyncThreshold
+                        + min(measured.positionUncertainty, Self.maximumUncertaintyAllowance)
                 )
 
                 if state.inFlightPollForceEmit || trackChanged || statusChanged || drifted {
@@ -748,77 +801,43 @@ public final class SpotifyPlaybackMonitor: @unchecked Sendable {
                         state.isSpotifyFrontmost = false
                         state.boostUntil = nil
                     }
-                    toEmit.append(.snapshot(measured))
+                    events.append(.snapshot(measured))
                 }
 
-                let sleepTask = wakePollLoopIfScheduleChangedLocked(now: now)
-                return (state.continuation, toEmit, sleepTask)
+                return trackChanged
+                    && previous.track != nil
+                    && measured.status == .playing
+                    && measured.position < 0.5
+                    && state.pendingConfirmTask == nil
             }
 
-            sleepToCancel?.cancel()
-            for event in eventsToEmit {
-                cont?.yield(event)
+            if shouldScheduleTrackStartFollowUp, trackStartFollowUpConfirmDelayNanoseconds > 0 {
+                scheduleQuickConfirmation(delayNanoseconds: trackStartFollowUpConfirmDelayNanoseconds)
             }
         } catch SpotifyBridgeError.automationPermissionDenied {
-            let now = nowProvider()
-            let (cont, shouldEmit, sleepToCancel) = lock.withLock { () -> (
-                AsyncStream<PlaybackMonitorEvent>.Continuation?,
-                Bool,
-                Task<Void, Never>?
-            ) in
-                guard state.sessionID == startSession else {
-                    return (nil, false, nil)
-                }
+            mutateState(now: nowProvider()) { events in
+                guard state.sessionID == startSession else { return }
                 let alreadyDenied = state.isPermissionDenied
                 state.isPermissionDenied = true
                 state.lastEmittedError = nil
-                let sleepTask = wakePollLoopIfScheduleChangedLocked(now: now)
-                return (state.continuation, !alreadyDenied || state.inFlightPollForceEmit, sleepTask)
-            }
-            sleepToCancel?.cancel()
-            if shouldEmit {
-                cont?.yield(.permissionDenied)
+                if !alreadyDenied || state.inFlightPollForceEmit {
+                    events.append(.permissionDenied)
+                }
             }
         } catch SpotifyBridgeError.notRunning {
-            let now = nowProvider()
-            let (cont, eventsToEmit, sleepToCancel) = lock.withLock { () -> (
-                AsyncStream<PlaybackMonitorEvent>.Continuation?,
-                [PlaybackMonitorEvent],
-                Task<Void, Never>?
-            ) in
-                guard state.sessionID == startSession, state.stateGeneration == startGen else {
-                    return (nil, [], nil)
-                }
-                var toEmit: [PlaybackMonitorEvent] = []
-                if state.lastEmittedError != nil {
-                    state.lastEmittedError = nil
-                    toEmit.append(.bridgeError(nil))
-                }
-                if state.inFlightPollForceEmit || state.latestSnapshot.isSpotifyRunning {
-                    state.latestSnapshot = .idle
-                    state.isSpotifyFrontmost = false
-                    state.boostUntil = nil
-                    toEmit.append(.snapshot(.idle))
-                }
-                let sleepTask = wakePollLoopIfScheduleChangedLocked(now: now)
-                return (state.continuation, toEmit, sleepTask)
-            }
-            sleepToCancel?.cancel()
-            for event in eventsToEmit {
-                cont?.yield(event)
+            mutateState(now: nowProvider()) { events in
+                guard state.sessionID == startSession, state.stateGeneration == startGen else { return }
+                markSpotifyNotRunningLocked(into: &events)
             }
         } catch {
             let message = error.localizedDescription
-            let (cont, shouldEmit) = lock.withLock { () -> (AsyncStream<PlaybackMonitorEvent>.Continuation?, Bool) in
-                guard state.sessionID == startSession, state.stateGeneration == startGen else {
-                    return (nil, false)
-                }
+            mutateState(now: nowProvider(), reconcilesSchedule: false) { events in
+                guard state.sessionID == startSession, state.stateGeneration == startGen else { return }
                 let changed = state.lastEmittedError != message
                 state.lastEmittedError = message
-                return (state.continuation, changed || state.inFlightPollForceEmit)
-            }
-            if shouldEmit {
-                cont?.yield(.bridgeError(message))
+                if changed || state.inFlightPollForceEmit {
+                    events.append(.bridgeError(message))
+                }
             }
         }
     }
@@ -866,6 +885,57 @@ public final class SpotifyPlaybackMonitor: @unchecked Sendable {
                 return .cancelled
             }
             return wasRescheduled ? .rescheduled : .elapsed
+        }
+    }
+
+    /// Runs `body` on the state under the lock. Then, outside the lock, cancels a poll sleep whose
+    /// schedule no longer matches the state (unless `reconcilesSchedule` is false, for mutations that
+    /// cannot affect the schedule) and yields the events `body` collected, in order.
+    @discardableResult
+    private func mutateState<Result>(
+        now: Date,
+        reconcilesSchedule: Bool = true,
+        _ body: (_ events: inout [PlaybackMonitorEvent]) -> Result
+    ) -> Result {
+        var events: [PlaybackMonitorEvent] = []
+        let (result, continuation, staleSleep) = lock.withLock { () -> (
+            Result,
+            AsyncStream<PlaybackMonitorEvent>.Continuation?,
+            Task<Void, Never>?
+        ) in
+            let result = body(&events)
+            let staleSleep = reconcilesSchedule ? wakePollLoopIfScheduleChangedLocked(now: now) : nil
+            return (result, state.continuation, staleSleep)
+        }
+        staleSleep?.cancel()
+        for event in events {
+            continuation?.yield(event)
+        }
+        return result
+    }
+
+    /// A successful bridge interaction proves earlier permission/bridge errors are resolved.
+    private func clearReportedErrorLocked(into events: inout [PlaybackMonitorEvent]) {
+        if state.isPermissionDenied {
+            state.isPermissionDenied = false
+            state.lastEmittedError = nil
+            events.append(.permissionRestored)
+        } else if state.lastEmittedError != nil {
+            state.lastEmittedError = nil
+            events.append(.bridgeError(nil))
+        }
+    }
+
+    private func markSpotifyNotRunningLocked(into events: inout [PlaybackMonitorEvent]) {
+        if state.lastEmittedError != nil {
+            state.lastEmittedError = nil
+            events.append(.bridgeError(nil))
+        }
+        if state.inFlightPollForceEmit || state.latestSnapshot.isSpotifyRunning {
+            state.latestSnapshot = .idle
+            state.isSpotifyFrontmost = false
+            state.boostUntil = nil
+            events.append(.snapshot(.idle))
         }
     }
 
@@ -919,14 +989,47 @@ public final class SpotifyPlaybackMonitor: @unchecked Sendable {
         return pollIntervals.pausedOrStopped
     }
 
+    /// Registers for Spotify's playback notification. A real `DistributedNotificationCenter` gets a
+    /// `.deliverImmediately` registration (see the type documentation); test centers use the block API.
+    private static func addPlaybackStateObserver(
+        to center: NotificationCenter,
+        handler: @escaping @Sendable (Notification) -> Void
+    ) -> NSObjectProtocol {
+        guard let distributed = center as? DistributedNotificationCenter else {
+            return center.addObserver(forName: playbackStateNotification, object: nil, queue: nil, using: handler)
+        }
+        let trampoline = NotificationTrampoline(handler: handler)
+        distributed.addObserver(
+            trampoline,
+            selector: #selector(NotificationTrampoline.receive(_:)),
+            name: playbackStateNotification,
+            object: nil,
+            suspensionBehavior: .deliverImmediately
+        )
+        return trampoline
+    }
+
     private static func defaultIsSpotifyFrontmost() -> Bool {
-        NSWorkspace.shared.frontmostApplication?.bundleIdentifier == AppleScriptSpotifyBridge.spotifyBundleIdentifier
+        NSWorkspace.shared.frontmostApplication?.bundleIdentifier == AppleEventSpotifyBridge.spotifyBundleIdentifier
     }
 
     private static func isSpotifyWorkspaceNotification(_ notification: Notification) -> Bool {
         guard let app = notification.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication else {
             return false
         }
-        return app.bundleIdentifier == AppleScriptSpotifyBridge.spotifyBundleIdentifier
+        return app.bundleIdentifier == AppleEventSpotifyBridge.spotifyBundleIdentifier
+    }
+}
+
+/// Selector target for `DistributedNotificationCenter`, whose suspension-behavior API has no block variant.
+private final class NotificationTrampoline: NSObject, Sendable {
+    private let handler: @Sendable (Notification) -> Void
+
+    init(handler: @escaping @Sendable (Notification) -> Void) {
+        self.handler = handler
+    }
+
+    @objc func receive(_ notification: Notification) {
+        handler(notification)
     }
 }

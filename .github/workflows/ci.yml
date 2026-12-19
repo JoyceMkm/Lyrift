@@ -21,7 +21,14 @@ jobs:
         run: swift --version
 
       - name: Build
-        run: swift build
+        run: swift build -Xswiftc -warnings-as-errors
 
       - name: Test
-        run: swift test
+        run: swift test -Xswiftc -warnings-as-errors
+
+      - name: Test (Thread Sanitizer)
+        run: swift test --sanitize=thread
+
+      - name: Package app bundle (ad-hoc)
+        # Catches packaging regressions, including a missing Apple Events entitlement.
+        run: ./scripts/build-app.sh release

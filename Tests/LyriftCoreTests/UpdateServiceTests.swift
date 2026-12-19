@@ -287,6 +287,35 @@ final class UpdateServiceTests: XCTestCase {
         XCTAssertEqual(customAllowed.dmgDownloadURL?.host, "evil.example.com")
     }
 
+    func testPlainTextNotesDropMarkdownSyntax() throws {
+        let release = ReleaseInfo(
+            tagName: "v1.0.0",
+            version: SemanticVersion(major: 1, minor: 0, patch: 0),
+            title: "v1.0.0",
+            notes: """
+            ## What's Changed
+
+            * **Faster** lookup by @someone in [#12](https://example.com/12)\r
+              - `LRCLIB` first
+            #hashtag stays
+            """,
+            htmlURL: try XCTUnwrap(URL(string: "https://example.com")),
+            dmgDownloadURL: nil,
+            dmgFileName: nil,
+            sha256DownloadURL: nil,
+            publishedAt: nil
+        )
+        XCTAssertEqual(
+            release.plainTextNotes,
+            """
+            What's Changed
+            • Faster lookup by @someone in #12
+            • LRCLIB first
+            #hashtag stays
+            """
+        )
+    }
+
     // MARK: - UpdateService.checkForUpdates (Mock URLProtocol)
 
     func testCheckForUpdatesUpdateAvailableUpToDateAndErrors() async throws {
@@ -812,7 +841,233 @@ final class UpdateServiceTests: XCTestCase {
         XCTAssertFalse(FileManager.default.fileExists(atPath: backupApp.path), "No backup bundle should be created on abort")
     }
 
+    // MARK: - Ephemeral URLSessions
+
+    func testDefaultUpdaterSessionsAreEphemeralWithNoDiskCache() {
+        let service = UpdateService()
+        let serviceConfig = service.session.configuration
+        XCTAssertNil(serviceConfig.urlCache, "UpdateService default session must disable URLCache")
+        XCTAssertEqual(serviceConfig.requestCachePolicy, .reloadIgnoringLocalCacheData)
+        XCTAssertTrue(
+            serviceConfig.urlCredentialStorage !== URLCredentialStorage.shared,
+            "UpdateService default session must use ephemeral credential storage"
+        )
+        XCTAssertTrue(
+            serviceConfig.httpCookieStorage !== HTTPCookieStorage.shared,
+            "UpdateService default session must use ephemeral cookie storage"
+        )
+
+        let installer = UpdateInstaller()
+        let installerConfig = installer.session.configuration
+        XCTAssertNil(installerConfig.urlCache, "UpdateInstaller default session must disable URLCache")
+        XCTAssertEqual(installerConfig.requestCachePolicy, .reloadIgnoringLocalCacheData)
+        XCTAssertTrue(
+            installerConfig.urlCredentialStorage !== URLCredentialStorage.shared,
+            "UpdateInstaller default session must use ephemeral credential storage"
+        )
+        XCTAssertTrue(
+            installerConfig.httpCookieStorage !== HTTPCookieStorage.shared,
+            "UpdateInstaller default session must use ephemeral cookie storage"
+        )
+    }
+
+    // MARK: - scripts/ed25519-tool.swift CLI Integration
+
+    func testEd25519ToolCLIGeneratePublicKeySignAndVerifyRoundTrip() async throws {
+        let toolURL = repositoryRootURL().appendingPathComponent("scripts/ed25519-tool.swift")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: toolURL.path), "Expected tool at \(toolURL.path)")
+
+        let dir = makeTempDir()
+        let keyFileURL = dir.appendingPathComponent("release-signing.key")
+
+        // 1. generate: writes 0600 private key file and prints valid Base64 public key.
+        let genResult = try await runEd25519Tool(toolURL: toolURL, arguments: ["generate", keyFileURL.path])
+        XCTAssertEqual(genResult.exitCode, 0, "generate failed: \(genResult.output)")
+        let generatedPublicKey = genResult.output
+        XCTAssertNoThrow(try UpdateInstaller.parsePublicKey(base64: generatedPublicKey))
+
+        let attrs = try FileManager.default.attributesOfItem(atPath: keyFileURL.path)
+        let posixPermissions = (attrs[.posixPermissions] as? NSNumber)?.uint16Value
+        XCTAssertEqual(posixPermissions, 0o600, "Generated private key file must be created with 0600 permissions")
+
+        let originalKeyContent = try String(contentsOf: keyFileURL, encoding: .utf8)
+        let trimmedSeedBase64 = originalKeyContent.trimmingCharacters(in: .whitespacesAndNewlines)
+        let rawSeed = try XCTUnwrap(Data(base64Encoded: trimmedSeedBase64))
+        XCTAssertEqual(rawSeed.count, 32)
+
+        // 2. generate no-clobber: refuses to overwrite an existing file or symlink.
+        let clobberResult = try await runEd25519Tool(toolURL: toolURL, arguments: ["generate", keyFileURL.path])
+        XCTAssertNotEqual(clobberResult.exitCode, 0, "generate must refuse to overwrite an existing key file")
+        XCTAssertEqual(
+            try String(contentsOf: keyFileURL, encoding: .utf8),
+            originalKeyContent,
+            "Refused generate must not modify existing key file"
+        )
+
+        let symlinkURL = dir.appendingPathComponent("symlink.key")
+        let symlinkTargetURL = dir.appendingPathComponent("nonexistent-target.key")
+        try FileManager.default.createSymbolicLink(at: symlinkURL, withDestinationURL: symlinkTargetURL)
+        let symlinkResult = try await runEd25519Tool(toolURL: toolURL, arguments: ["generate", symlinkURL.path])
+        XCTAssertNotEqual(symlinkResult.exitCode, 0, "generate must refuse to follow symlinks (O_NOFOLLOW)")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: symlinkTargetURL.path))
+
+        // 3. public-key: derives matching Base64 public key from key file.
+        let pubKeyResult = try await runEd25519Tool(
+            toolURL: toolURL,
+            arguments: ["public-key"],
+            extraEnvironment: ["LYRIFT_ED25519_PRIVATE_KEY_FILE": keyFileURL.path]
+        )
+        XCTAssertEqual(pubKeyResult.exitCode, 0, "public-key failed: \(pubKeyResult.output)")
+        XCTAssertEqual(pubKeyResult.output, generatedPublicKey)
+
+        // Prepare sample artifact payload and its raw 32-byte SHA-256 digest.
+        let payloadURL = dir.appendingPathComponent("Lyrift-test.dmg")
+        let payloadData = Data("lyrift-ed25519-cli-round-trip-payload".utf8)
+        try payloadData.write(to: payloadURL)
+        let digest = Data(SHA256.hash(data: payloadData))
+
+        // 4a. sign with Base64 seed via LYRIFT_ED25519_PRIVATE_KEY env var.
+        let sigBase64URL = dir.appendingPathComponent("payload-base64.sig")
+        let signBase64Result = try await runEd25519Tool(
+            toolURL: toolURL,
+            arguments: ["sign", payloadURL.path, sigBase64URL.path],
+            extraEnvironment: ["LYRIFT_ED25519_PRIVATE_KEY": trimmedSeedBase64]
+        )
+        XCTAssertEqual(signBase64Result.exitCode, 0, "sign (Base64) failed: \(signBase64Result.output)")
+        let sigBase64Data = try Data(contentsOf: sigBase64URL)
+        XCTAssertNoThrow(
+            try UpdateInstaller.verifyEd25519Signature(
+                sigBase64Data,
+                forSHA256Digest: digest,
+                publicKeyBase64: generatedPublicKey
+            )
+        )
+
+        // 4b. sign with raw 32-byte binary key file via LYRIFT_ED25519_PRIVATE_KEY_FILE.
+        let rawKeyFileURL = dir.appendingPathComponent("raw-32byte.key")
+        try rawSeed.write(to: rawKeyFileURL)
+        let rawPubResult = try await runEd25519Tool(
+            toolURL: toolURL,
+            arguments: ["public-key"],
+            extraEnvironment: ["LYRIFT_ED25519_PRIVATE_KEY_FILE": rawKeyFileURL.path]
+        )
+        XCTAssertEqual(rawPubResult.exitCode, 0, "public-key (raw) failed: \(rawPubResult.output)")
+        XCTAssertEqual(rawPubResult.output, generatedPublicKey)
+
+        let sigRawKeyURL = dir.appendingPathComponent("payload-raw.sig")
+        let signRawResult = try await runEd25519Tool(
+            toolURL: toolURL,
+            arguments: ["sign", payloadURL.path, sigRawKeyURL.path],
+            extraEnvironment: ["LYRIFT_ED25519_PRIVATE_KEY_FILE": rawKeyFileURL.path]
+        )
+        XCTAssertEqual(signRawResult.exitCode, 0, "sign (raw) failed: \(signRawResult.output)")
+        let sigRawKeyData = try Data(contentsOf: sigRawKeyURL)
+        XCTAssertNoThrow(
+            try UpdateInstaller.verifyEd25519Signature(
+                sigRawKeyData,
+                forSHA256Digest: digest,
+                publicKeyBase64: generatedPublicKey
+            )
+        )
+
+        // 4c. sign with RFC 8410 PKCS#8 PEM via LYRIFT_ED25519_PRIVATE_KEY.
+        let pkcs8Prefix = Data([
+            0x30, 0x2e, 0x02, 0x01, 0x00, 0x30, 0x05, 0x06,
+            0x03, 0x2b, 0x65, 0x70, 0x04, 0x22, 0x04, 0x20
+        ])
+        let pem = """
+        -----BEGIN PRIVATE KEY-----
+        \((pkcs8Prefix + rawSeed).base64EncodedString())
+        -----END PRIVATE KEY-----
+        """
+        let pemPubResult = try await runEd25519Tool(
+            toolURL: toolURL,
+            arguments: ["public-key"],
+            extraEnvironment: ["LYRIFT_ED25519_PRIVATE_KEY": pem]
+        )
+        XCTAssertEqual(pemPubResult.exitCode, 0, "public-key (PEM) failed: \(pemPubResult.output)")
+        XCTAssertEqual(pemPubResult.output, generatedPublicKey)
+
+        let sigPEMURL = dir.appendingPathComponent("payload-pem.sig")
+        let signPEMResult = try await runEd25519Tool(
+            toolURL: toolURL,
+            arguments: ["sign", payloadURL.path, sigPEMURL.path],
+            extraEnvironment: ["LYRIFT_ED25519_PRIVATE_KEY": pem]
+        )
+        XCTAssertEqual(signPEMResult.exitCode, 0, "sign (PEM) failed: \(signPEMResult.output)")
+        let sigPEMData = try Data(contentsOf: sigPEMURL)
+        XCTAssertNoThrow(
+            try UpdateInstaller.verifyEd25519Signature(
+                sigPEMData,
+                forSHA256Digest: digest,
+                publicKeyBase64: generatedPublicKey
+            )
+        )
+
+        // Tampered digest must be rejected by UpdateInstaller.verifyEd25519Signature.
+        let tamperedDigest = Data(SHA256.hash(data: payloadData + Data([0x01])))
+        XCTAssertThrowsError(
+            try UpdateInstaller.verifyEd25519Signature(
+                sigPEMData,
+                forSHA256Digest: tamperedDigest,
+                publicKeyBase64: generatedPublicKey
+            )
+        ) { error in
+            XCTAssertEqual(error as? UpdateError, .invalidSignature)
+        }
+    }
+
     // MARK: - Test Fixtures & Helpers
+
+    private func repositoryRootURL() -> URL {
+        URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent() // LyriftCoreTests
+            .deletingLastPathComponent() // Tests
+            .deletingLastPathComponent() // repo root
+    }
+
+    private func runEd25519Tool(
+        toolURL: URL,
+        arguments: [String],
+        extraEnvironment: [String: String] = [:]
+    ) async throws -> (exitCode: Int32, output: String) {
+        try await withCheckedThrowingContinuation { continuation in
+            DispatchQueue.global(qos: .userInitiated).async {
+                let process = Process()
+                process.executableURL = URL(fileURLWithPath: "/usr/bin/swift")
+                process.arguments = [toolURL.path] + arguments
+                process.standardInput = FileHandle.nullDevice
+
+                var env = ProcessInfo.processInfo.environment
+                env.removeValue(forKey: "LYRIFT_ED25519_PRIVATE_KEY")
+                env.removeValue(forKey: "LYRIFT_ED25519_PRIVATE_KEY_FILE")
+                for (key, value) in extraEnvironment {
+                    env[key] = value
+                }
+                process.environment = env
+
+                let pipe = Pipe()
+                process.standardOutput = pipe
+                process.standardError = pipe
+
+                do {
+                    try process.run()
+                } catch {
+                    continuation.resume(throwing: error)
+                    return
+                }
+
+                try? pipe.fileHandleForWriting.close()
+                let data = (try? pipe.fileHandleForReading.readToEnd()) ?? Data()
+                try? pipe.fileHandleForReading.close()
+                process.waitUntilExit()
+
+                let output = String(data: data, encoding: .utf8)?
+                    .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                continuation.resume(returning: (process.terminationStatus, output))
+            }
+        }
+    }
 
     private func makeMockSession() -> URLSession {
         let config = URLSessionConfiguration.ephemeral

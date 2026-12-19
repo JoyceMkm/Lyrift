@@ -1,4 +1,5 @@
 import Foundation
+import OSLog
 
 public enum LyricsCandidatePayload: Equatable, Sendable {
     case lrclib(LRCLIBRecord)
@@ -68,6 +69,27 @@ public enum LyricsProviderError: Error, LocalizedError, Equatable, Sendable {
     case httpError(provider: LyricsProviderID, statusCode: Int)
     case apiError(provider: LyricsProviderID, code: Int, message: String?)
     case invalidResponse(provider: LyricsProviderID)
+    case timedOut(provider: LyricsProviderID)
+
+    /// Whether retrying later (or after the network returns) may succeed. API-level rejections and
+    /// malformed responses are treated as permanent so they can be negatively cached.
+    public static func isTransient(_ error: Error) -> Bool {
+        switch error {
+        case is URLError:
+            return true
+        case let providerError as LyricsProviderError:
+            switch providerError {
+            case .httpError, .timedOut:
+                return true
+            case .apiError, .invalidResponse:
+                return false
+            }
+        case is DecodingError:
+            return false
+        default:
+            return true
+        }
+    }
 
     public var errorDescription: String? {
         switch self {
@@ -77,6 +99,8 @@ public enum LyricsProviderError: Error, LocalizedError, Equatable, Sendable {
             return L10n.Errors.providerAPIError(provider: provider.displayName, code: code, message: message)
         case let .invalidResponse(provider):
             return L10n.Errors.providerInvalidResponse(provider: provider.displayName)
+        case let .timedOut(provider):
+            return L10n.Errors.providerTimedOut(provider: provider.displayName)
         }
     }
 }
@@ -102,8 +126,42 @@ public enum LyricsURLSessionFactory {
 public enum LyricsMatcher {
     private static let posixLocale = Locale(identifier: "en_US_POSIX")
     private static let traditionalToSimplified = StringTransform("Traditional-Simplified")
+    private static let allowedNormalizedScalars = CharacterSet.alphanumerics.union(.whitespaces)
 
     public static func normalize(_ input: String) -> String {
+        guard !input.isEmpty else { return "" }
+
+        // Fast ASCII path: skips ICU Traditional-Simplified transform, POSIX folding, and CharacterSet lookups.
+        if input.utf8.allSatisfy({ $0 < 0x80 }) {
+            var bytes: [UInt8] = []
+            bytes.reserveCapacity(input.utf8.count)
+            var pendingSpace = false
+
+            for byte in input.utf8 {
+                // Strip ASCII apostrophe and backtick so "don't" -> "dont".
+                if byte == 0x27 || byte == 0x60 {
+                    continue
+                }
+                let lower: UInt8
+                if byte >= 0x41 && byte <= 0x5A {
+                    lower = byte &+ 32
+                } else {
+                    lower = byte
+                }
+                let isAlnum = (lower >= 0x61 && lower <= 0x7A) || (lower >= 0x30 && lower <= 0x39)
+                if isAlnum {
+                    if pendingSpace && !bytes.isEmpty {
+                        bytes.append(0x20)
+                    }
+                    pendingSpace = false
+                    bytes.append(lower)
+                } else {
+                    pendingSpace = true
+                }
+            }
+            return String(decoding: bytes, as: UTF8.self)
+        }
+
         // 1. Normalize Traditional Chinese to Simplified Chinese for cross-script CJK matching.
         let simplified = input.applyingTransform(traditionalToSimplified, reverse: false) ?? input
 
@@ -120,8 +178,7 @@ public enum LyricsMatcher {
             locale: posixLocale
         )
 
-        let allowed = CharacterSet.alphanumerics.union(.whitespaces)
-        let stripped = folded.unicodeScalars.map { allowed.contains($0) ? Character($0) : " " }
+        let stripped = folded.unicodeScalars.map { allowedNormalizedScalars.contains($0) ? Character($0) : " " }
         let collapsed = String(stripped)
             .split(whereSeparator: { $0.isWhitespace })
             .joined(separator: " ")
@@ -140,8 +197,10 @@ public enum LyricsMatcher {
     /// Computes a `[0, 1]` similarity score between two normalized strings, combining
     /// token Jaccard similarity with character bigram Dice similarity for CJK and spaceless strings.
     public static func textSimilarity(_ lhs: String, _ rhs: String) -> Double {
-        let a = normalize(lhs)
-        let b = normalize(rhs)
+        normalizedTextSimilarity(normalize(lhs), normalize(rhs))
+    }
+
+    private static func normalizedTextSimilarity(_ a: String, _ b: String) -> Double {
         if a.isEmpty || b.isEmpty { return 0 }
         if a == b { return 1.0 }
 
@@ -150,8 +209,8 @@ public enum LyricsMatcher {
             return 0.72 + 0.23 * ratio
         }
 
-        let tokensA = Set(a.split(separator: " ").map(String.init))
-        let tokensB = Set(b.split(separator: " ").map(String.init))
+        let tokensA = Set(a.split(separator: " "))
+        let tokensB = Set(b.split(separator: " "))
         let jaccard: Double
         if !tokensA.isEmpty && !tokensB.isEmpty {
             let intersection = tokensA.intersection(tokensB).count
@@ -181,28 +240,29 @@ public enum LyricsMatcher {
         candidateTitleAliases: [String] = [],
         candidateArtistAliases: [String] = []
     ) -> Double {
-        let trackTitles = deduplicatedNonEmpty([track.name, track.cleanedName, track.strippedSubtitleName])
-        let candidateTitles = deduplicatedNonEmpty([candidateTitle] + candidateTitleAliases)
+        let trackTitles = deduplicatedNonEmpty([track.name, track.cleanedName, track.strippedSubtitleName].map(normalize))
+        let candidateTitles = deduplicatedNonEmpty(([candidateTitle] + candidateTitleAliases).map(normalize))
 
         var titleScore: Double = 0
         for trackTitle in trackTitles {
             for candidate in candidateTitles {
-                titleScore = max(titleScore, textSimilarity(trackTitle, candidate))
+                titleScore = max(titleScore, normalizedTextSimilarity(trackTitle, candidate))
                 if titleScore >= 1.0 { break }
             }
             if titleScore >= 1.0 { break }
         }
 
-        let trackArtists = deduplicatedNonEmpty([track.artist, track.primaryArtist])
-        let candidateArtists = deduplicatedNonEmpty([candidateArtist] + candidateArtistAliases)
+        let trackArtistsRaw = deduplicatedNonEmpty([track.artist, track.primaryArtist])
+        let candidateArtistsRaw = deduplicatedNonEmpty([candidateArtist] + candidateArtistAliases)
+        let trackArtists = trackArtistsRaw.map { (raw: $0, normalized: normalize($0), isCJK: containsCJK($0)) }
+        let candidateArtists = candidateArtistsRaw.map { (raw: $0, normalized: normalize($0), isCJK: containsCJK($0)) }
 
         var artistScore: Double = 0
         for trackArtist in trackArtists {
-            let trackIsCJK = containsCJK(trackArtist)
             for candidate in candidateArtists {
-                artistScore = max(artistScore, textSimilarity(trackArtist, candidate))
-                if trackIsCJK != containsCJK(candidate) {
-                    artistScore = max(artistScore, romanizedArtistSimilarity(trackArtist, candidate))
+                artistScore = max(artistScore, normalizedTextSimilarity(trackArtist.normalized, candidate.normalized))
+                if trackArtist.isCJK != candidate.isCJK {
+                    artistScore = max(artistScore, romanizedArtistSimilarity(trackArtist.raw, candidate.raw))
                 }
                 if artistScore >= 1.0 { break }
             }
@@ -214,8 +274,8 @@ public enum LyricsMatcher {
 
         // Prevent false-positive same-title different-artist matches unless title and duration
         // match tightly (preserving cross-script aliases with 3-5s master silence differences).
-        let hasTrackArtist = trackArtists.contains { !normalize($0).isEmpty }
-        let hasCandidateArtist = candidateArtists.contains { !normalize($0).isEmpty }
+        let hasTrackArtist = trackArtists.contains { !$0.normalized.isEmpty }
+        let hasCandidateArtist = candidateArtists.contains { !$0.normalized.isEmpty }
         if hasTrackArtist && hasCandidateArtist && artistScore < 0.25 {
             let hasTightDurationMatch: Bool
             if let candidateDuration, candidateDuration > 0, track.duration > 0 {
@@ -278,20 +338,21 @@ public enum LyricsMatcher {
             return trackScore
         }
 
+        let normalizedQuery = normalize(query)
         let combined = [candidateTitle, candidateArtist]
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
             .filter { !$0.isEmpty }
             .joined(separator: " ")
 
         var querySim = max(
-            textSimilarity(query, candidateTitle),
-            textSimilarity(query, combined)
+            normalizedTextSimilarity(normalizedQuery, normalize(candidateTitle)),
+            normalizedTextSimilarity(normalizedQuery, normalize(combined))
         )
         for alias in candidateTitleAliases {
-            querySim = max(querySim, textSimilarity(query, alias))
+            querySim = max(querySim, normalizedTextSimilarity(normalizedQuery, normalize(alias)))
         }
         for alias in candidateArtistAliases {
-            querySim = max(querySim, textSimilarity(query, alias) * 0.85)
+            querySim = max(querySim, normalizedTextSimilarity(normalizedQuery, normalize(alias)) * 0.85)
         }
 
         var score = querySim * 0.40
@@ -480,27 +541,27 @@ public enum LyricsMatcher {
     private static func bigramDiceSimilarity(_ a: String, _ b: String) -> Double {
         if a.isEmpty || b.isEmpty { return 0 }
         if a == b { return 1.0 }
-        let charsA = Array(a)
-        let charsB = Array(b)
-        guard charsA.count >= 2, charsB.count >= 2 else { return 0 }
+        let scalarsA = Array(a.unicodeScalars)
+        let scalarsB = Array(b.unicodeScalars)
+        guard scalarsA.count >= 2, scalarsB.count >= 2 else { return 0 }
 
-        var countsA: [String: Int] = [:]
-        countsA.reserveCapacity(charsA.count - 1)
-        for i in 0..<(charsA.count - 1) {
-            let bigram = String([charsA[i], charsA[i + 1]])
+        var countsA: [UInt64: Int] = [:]
+        countsA.reserveCapacity(scalarsA.count - 1)
+        for i in 0..<(scalarsA.count - 1) {
+            let bigram = (UInt64(scalarsA[i].value) << 32) | UInt64(scalarsA[i + 1].value)
             countsA[bigram, default: 0] += 1
         }
 
         var intersection = 0
-        for i in 0..<(charsB.count - 1) {
-            let bigram = String([charsB[i], charsB[i + 1]])
+        for i in 0..<(scalarsB.count - 1) {
+            let bigram = (UInt64(scalarsB[i].value) << 32) | UInt64(scalarsB[i + 1].value)
             if let remaining = countsA[bigram], remaining > 0 {
                 intersection += 1
                 countsA[bigram] = remaining - 1
             }
         }
 
-        let totalBigrams = (charsA.count - 1) + (charsB.count - 1)
+        let totalBigrams = (scalarsA.count - 1) + (scalarsB.count - 1)
         return totalBigrams > 0 ? (2.0 * Double(intersection)) / Double(totalBigrams) : 0
     }
 }
@@ -513,6 +574,8 @@ public enum LyricsFetchStatus: Equatable, Sendable {
 
 public struct LyricsFetchResult: Equatable, Sendable {
     public let status: LyricsFetchStatus
+    /// The providers could not be reached, so `status` carries cached lyrics that a lookup may still improve on.
+    public let isOfflineFallback: Bool
 
     public var document: LyricsDocument? {
         if case let .found(doc, _) = status {
@@ -535,28 +598,41 @@ public struct LyricsFetchResult: Equatable, Sendable {
         return nil
     }
 
-    public init(status: LyricsFetchStatus) {
+    public init(status: LyricsFetchStatus, isOfflineFallback: Bool = false) {
         self.status = status
+        self.isOfflineFallback = isOfflineFallback
     }
 
     /// Backward-compatible initializer.
     public init(document: LyricsDocument?, fromCache: Bool) {
-        if let document {
-            self.status = .found(document, fromCache: fromCache)
-        } else {
-            self.status = .notFound
-        }
+        self.init(status: document.map { .found($0, fromCache: fromCache) } ?? .notFound)
     }
 }
 
 /// Coordinates caching and concurrent multi-provider lyrics lookup.
 public actor LyricsService {
+    /// After this long, the best synced result already received is returned instead of waiting
+    /// for slower providers.
+    public static let defaultSoftDeadline: TimeInterval = 5
+    /// After this long, providers that have not answered are abandoned and reported as timed out.
+    public static let defaultHardDeadline: TimeInterval = 15
+    /// Lyrics timed against a recording within this many seconds of the playing track count as the same edit.
+    public static let durationMatchTolerance: TimeInterval = 3
+
+    private static let logger = Logger(subsystem: "com.lyrift.app", category: "LyricsService")
+
     private let providers: [LyricsProviderID: any LyricsProvider]
     private let cache: LyricsCache
+    private let localLyricsDirectory: URL
+    private let softDeadlineNanoseconds: UInt64
+    private let hardDeadlineNanoseconds: UInt64
 
     public init(
         providers: [any LyricsProvider] = [LRCLIBProvider(), NetEaseProvider(), KugouProvider()],
-        cache: LyricsCache = LyricsCache()
+        cache: LyricsCache = LyricsCache(),
+        localLyricsDirectory: URL? = nil,
+        softDeadline: TimeInterval = LyricsService.defaultSoftDeadline,
+        hardDeadline: TimeInterval = LyricsService.defaultHardDeadline
     ) {
         var map: [LyricsProviderID: any LyricsProvider] = [:]
         for provider in providers {
@@ -564,77 +640,252 @@ public actor LyricsService {
         }
         self.providers = map
         self.cache = cache
+        self.localLyricsDirectory = localLyricsDirectory
+            ?? FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
+                .appendingPathComponent("Lyrift", isDirectory: true)
+                .appendingPathComponent("LocalLyrics", isDirectory: true)
+        self.softDeadlineNanoseconds = UInt64(max(0, softDeadline) * 1_000_000_000)
+        self.hardDeadlineNanoseconds = UInt64(max(softDeadline, hardDeadline) * 1_000_000_000)
     }
 
+    private struct RankedDocument {
+        let orderIndex: Int
+        let document: LyricsDocument
+    }
+
+    private enum ProviderEvent<Output: Sendable>: Sendable {
+        case answer(index: Int, Result<Output, Error>)
+        case softDeadline
+        case hardDeadline
+    }
+
+    private struct ProviderAnswers<Output: Sendable> {
+        var successes: [(orderIndex: Int, output: Output)] = []
+        var failures: [(orderIndex: Int, error: Error)] = []
+        var pending: Set<Int>
+        var softDeadlinePassed = false
+
+        var orderedFailures: [(orderIndex: Int, error: Error)] {
+            failures.sorted { $0.orderIndex < $1.orderIndex }
+        }
+
+        /// Providers that may still have something to offer: abandoned, timed out or unreachable.
+        var unanswered: Set<Int> {
+            pending.union(failures.filter { LyricsProviderError.isTransient($0.error) }.map(\.orderIndex))
+        }
+
+        /// Providers that did not say whether they have lyrics, including those that rejected the request.
+        var unsettled: Set<Int> {
+            pending.union(failures.map(\.orderIndex))
+        }
+    }
+
+    /// Asks all providers at once and collects answers until `isSatisfied`, every provider has answered, or the
+    /// hard deadline passes. Order indices are positions in `order`.
+    private func askProviders<Output: Sendable>(
+        in order: [LyricsProviderID],
+        _ request: @escaping @Sendable (any LyricsProvider) async throws -> Output,
+        until isSatisfied: (ProviderAnswers<Output>) -> Bool
+    ) async -> ProviderAnswers<Output> {
+        let asked = order.enumerated().compactMap { index, id in
+            providers[id].map { (index: index, id: id, provider: $0) }
+        }
+        var answers = ProviderAnswers<Output>(pending: Set(asked.map(\.index)))
+        let softDeadline = softDeadlineNanoseconds
+        let hardDeadline = hardDeadlineNanoseconds
+
+        await withTaskGroup(of: ProviderEvent<Output>?.self) { group in
+            for (index, _, provider) in asked {
+                group.addTask {
+                    do {
+                        return .answer(index: index, .success(try await request(provider)))
+                    } catch {
+                        return .answer(index: index, .failure(error))
+                    }
+                }
+            }
+            group.addTask {
+                do {
+                    try await Task.sleep(nanoseconds: softDeadline)
+                } catch {
+                    return nil
+                }
+                guard !Task.isCancelled else { return nil }
+                return .softDeadline
+            }
+            group.addTask {
+                do {
+                    try await Task.sleep(nanoseconds: hardDeadline)
+                } catch {
+                    return nil
+                }
+                guard !Task.isCancelled else { return nil }
+                return .hardDeadline
+            }
+
+            for await event in group {
+                guard let event else { continue }
+                switch event {
+                case let .answer(index, .success(output)):
+                    answers.pending.remove(index)
+                    answers.successes.append((index, output))
+                case let .answer(index, .failure(error)):
+                    answers.pending.remove(index)
+                    answers.failures.append((index, error))
+                case .softDeadline:
+                    answers.softDeadlinePassed = true
+                case .hardDeadline:
+                    for entry in asked where answers.pending.contains(entry.index) {
+                        answers.failures.append((entry.index, LyricsProviderError.timedOut(provider: entry.id)))
+                    }
+                    answers.pending.removeAll()
+                }
+                if answers.pending.isEmpty || isSatisfied(answers) {
+                    break
+                }
+            }
+            group.cancelAll()
+        }
+        return answers
+    }
+
+    /// - Parameter showMeanwhile: Receives cached lyrics worth showing while the providers are asked for better ones.
     public func fetchLyrics(
         for track: Track,
         preference: ProviderPreference,
-        forceRefresh: Bool = false
+        forceRefresh: Bool = false,
+        showMeanwhile: (@Sendable (LyricsDocument) async -> Void)? = nil
     ) async -> LyricsFetchResult {
         // Short-circuit advertisements and podcast episodes without hitting cache or network.
         guard track.isMusicTrack else {
             return LyricsFetchResult(status: .notFound)
         }
 
-        if !forceRefresh {
-            if let cached = await cache.loadLyrics(for: track, preference: preference) {
-                return LyricsFetchResult(status: .found(cached, fromCache: true))
-            }
-            if await cache.isNegativelyCached(for: track, preference: preference) {
-                return LyricsFetchResult(status: .notFound)
-            }
+        // A manual choice always wins, including over a forced refresh (e.g. after clearing the cache).
+        if let selected = await cache.loadUserSelection(for: track) {
+            return LyricsFetchResult(status: .found(selected, fromCache: true))
         }
 
-        let orderedIDs = preference.providerOrder
-        var successes: [(orderIndex: Int, id: LyricsProviderID, document: LyricsDocument)] = []
-        var failures: [(orderIndex: Int, id: LyricsProviderID, message: String)] = []
-
-        await withTaskGroup(of: (Int, LyricsProviderID, Result<LyricsDocument?, Error>).self) { group in
-            for (index, providerID) in orderedIDs.enumerated() {
-                guard let provider = providers[providerID] else { continue }
-                group.addTask {
-                    do {
-                        let doc = try await provider.fetchLyrics(for: track)
-                        return (index, providerID, .success(doc))
-                    } catch {
-                        return (index, providerID, .failure(error))
-                    }
-                }
-            }
-
-            for await (index, providerID, outcome) in group {
-                switch outcome {
-                case .success(let doc?):
-                    successes.append((index, providerID, doc))
-                case .success(nil):
-                    break
-                case .failure(let error):
-                    failures.append((index, providerID, error.localizedDescription))
-                }
-            }
+        // Check user's local `.lrc` directory before hitting cache or network.
+        if !forceRefresh, let localDoc = loadDiscoveredLocalLyrics(for: track) {
+            return LyricsFetchResult(status: .found(localDoc, fromCache: true))
         }
 
-        if let best = successes.min(by: { lhs, rhs in
-            let lhsRank = Self.kindPriority(lhs.document.kind)
-            let rhsRank = Self.kindPriority(rhs.document.kind)
-            if lhsRank != rhsRank {
-                return lhsRank < rhsRank
+        if !forceRefresh, let cached = await cache.loadLyrics(for: track, preference: preference) {
+            if cached.isUserSelected {
+                // Migrate choices made before selections had their own store.
+                await cache.saveUserSelection(cached, for: track)
             }
-            return lhs.orderIndex < rhs.orderIndex
-        }) {
-            await cache.saveLyrics(best.document, for: track)
-            return LyricsFetchResult(status: .found(best.document, fromCache: false))
+            return LyricsFetchResult(status: .found(cached, fromCache: true))
         }
 
-        if !failures.isEmpty {
-            let orderedFailures = failures.sorted { $0.orderIndex < $1.orderIndex }
-            let description = orderedFailures.map(\.message).joined(separator: "; ")
-            // Never negatively cache transient network/server errors.
-            return LyricsFetchResult(status: .failed(description))
+        // Cached lyrics that do not settle this lookup but may still beat what it finds.
+        let cached = await cache.loadFallbackLyrics(for: track, preference: preference)
+        // A forced refresh has to report its own outcome instead of quietly showing the old lyrics.
+        let fallback = forceRefresh ? nil : cached
+        if !forceRefresh, await cache.isNegativelyCached(for: track, preference: preference) {
+            return LyricsFetchResult(document: fallback, fromCache: true)
+        }
+        if let fallback {
+            await showMeanwhile?(fallback)
         }
 
-        await cache.recordNotFound(for: track, preference: preference)
-        return LyricsFetchResult(status: .notFound)
+        let order = preference.providerOrder
+        let answers = await askProviders(in: order) { provider in
+            try await provider.fetchLyrics(for: track)
+        } until: { answers in
+            guard let best = Self.best(of: Self.rankedDocuments(in: answers), for: track),
+                  best.document.kind == .synced
+            else {
+                return false
+            }
+            return answers.softDeadlinePassed || Self.isUnbeatable(best, by: answers.pending, for: track)
+        }
+
+        let unsettled = answers.unsettled
+        if let bestFound = Self.best(of: Self.rankedDocuments(in: answers), for: track) {
+            var best = bestFound
+            if let cached, let cachedIndex = order.firstIndex(of: cached.provider), unsettled.contains(cachedIndex) {
+                // The provider of the cached lyrics did not take them back, so only better ones may replace them.
+                let rankedCached = RankedDocument(orderIndex: cachedIndex, document: cached)
+                best = Self.best(of: [bestFound, rankedCached], for: track) ?? bestFound
+            }
+
+            let canImprove = !Self.isUnbeatable(best, by: unsettled, for: track)
+            // Skipping the track cancels the lookup, which says nothing about the providers still pending. One that
+            // was cut off mid-search may even report the plain text it had so far as its answer.
+            let isAbandoned = Task.isCancelled && (canImprove || best.document.kind != .synced)
+            if !isAbandoned {
+                let isDifferentEdit = best.document.kind == .synced && Self.durationTier(best.document, for: track) == 2
+                let isWorthRechecking = isDifferentEdit
+                    || best.document.kind == .instrumental
+                    || !LyricsCache.isCacheCompatible(best.document, with: preference)
+                await cache.saveLyrics(
+                    best.document,
+                    for: track,
+                    resolvedPreference: preference,
+                    isConclusive: !(canImprove && isWorthRechecking)
+                )
+            }
+            return LyricsFetchResult(status: .found(best.document, fromCache: best.document != bestFound.document))
+        }
+
+        let unanswered = answers.unanswered
+        if let fallback {
+            if unanswered.isEmpty {
+                await cache.recordNotFound(for: track, preference: preference)
+            }
+            return LyricsFetchResult(
+                status: .found(fallback, fromCache: true),
+                isOfflineFallback: !unanswered.isEmpty
+            )
+        }
+
+        let failures = answers.orderedFailures
+        if failures.isEmpty || (!answers.successes.isEmpty && unanswered.isEmpty) {
+            // A provider that keeps rejecting requests (e.g. anti-bot API errors) must not turn every
+            // lookup into a "failed" state that is retried forever; the others already said "not found".
+            for failure in failures {
+                Self.logger.notice("Lyrics provider rejected lookup: \(failure.error.localizedDescription, privacy: .public)")
+            }
+            await cache.recordNotFound(for: track, preference: preference)
+            return LyricsFetchResult(status: .notFound)
+        }
+
+        // Never negatively cache transient network/server errors.
+        let description = failures.map(\.error.localizedDescription).joined(separator: "; ")
+        return LyricsFetchResult(status: .failed(description))
+    }
+
+    private static func rankedDocuments(in answers: ProviderAnswers<LyricsDocument?>) -> [RankedDocument] {
+        answers.successes.compactMap { success in
+            success.output.map { RankedDocument(orderIndex: success.orderIndex, document: $0) }
+        }
+    }
+
+    private static func best(of successes: [RankedDocument], for track: Track) -> RankedDocument? {
+        successes.min { lhs, rhs in
+            let lhsRank = (kindPriority(lhs.document.kind), durationTier(lhs.document, for: track), lhs.orderIndex)
+            let rhsRank = (kindPriority(rhs.document.kind), durationTier(rhs.document, for: track), rhs.orderIndex)
+            return lhsRank < rhsRank
+        }
+    }
+
+    /// Whether no provider in `others` can still outrank `best`: there is none left, or `best` is synced, timed
+    /// against the same recording and from an earlier provider.
+    private static func isUnbeatable(_ best: RankedDocument, by others: Set<Int>, for track: Track) -> Bool {
+        if others.isEmpty {
+            return true
+        }
+        return best.document.kind == .synced
+            && durationTier(best.document, for: track) == 0
+            && others.allSatisfy { $0 > best.orderIndex }
+    }
+
+    /// `0`: timed against the same recording; `1`: unknown; `2`: a different edit of the song.
+    static func durationTier(_ document: LyricsDocument, for track: Track) -> Int {
+        guard let mismatch = document.durationMismatch(against: track.duration) else { return 1 }
+        return mismatch <= durationMatchTolerance ? 0 : 2
     }
 
     public func searchCandidates(
@@ -647,34 +898,12 @@ public actor LyricsService {
             return ([], nil)
         }
 
-        let orderedIDs = preference.providerOrder
-        var providerResults: [(orderIndex: Int, candidates: [LyricsSearchCandidate])] = []
-        var failures: [(orderIndex: Int, message: String)] = []
-
-        await withTaskGroup(of: (Int, Result<[LyricsSearchCandidate], Error>).self) { group in
-            for (index, providerID) in orderedIDs.enumerated() {
-                guard let provider = providers[providerID] else { continue }
-                group.addTask {
-                    do {
-                        let results = try await provider.searchCandidates(query: trimmedQuery, for: track)
-                        return (index, .success(results))
-                    } catch {
-                        return (index, .failure(error))
-                    }
-                }
-            }
-
-            for await (index, outcome) in group {
-                switch outcome {
-                case let .success(items):
-                    if !items.isEmpty {
-                        providerResults.append((index, items))
-                    }
-                case let .failure(error):
-                    failures.append((index, error.localizedDescription))
-                }
-            }
+        let answers = await askProviders(in: preference.providerOrder) { provider in
+            try await provider.searchCandidates(query: trimmedQuery, for: track)
+        } until: { answers in
+            answers.softDeadlinePassed && answers.successes.contains { !$0.output.isEmpty }
         }
+        let providerResults = answers.successes.filter { !$0.output.isEmpty }
 
         if !providerResults.isEmpty {
             let maxTotal = 15
@@ -686,7 +915,7 @@ public actor LyricsService {
             var combined: [(orderIndex: Int, candidate: LyricsSearchCandidate)] = []
 
             for entry in providerResults.sorted(by: { $0.orderIndex < $1.orderIndex }) {
-                let sortedProviderCandidates = entry.candidates.sorted { lhs, rhs in
+                let sortedProviderCandidates = entry.output.sorted { lhs, rhs in
                     let lhsRank = Self.syncedCandidatePriority(lhs.hasSyncedLyrics)
                     let rhsRank = Self.syncedCandidatePriority(rhs.hasSyncedLyrics)
                     if lhsRank != rhsRank {
@@ -717,15 +946,10 @@ public actor LyricsService {
             return (Array(ranked.prefix(maxTotal).map(\.candidate)), nil)
         }
 
-        if !failures.isEmpty {
-            let message = failures
-                .sorted { $0.orderIndex < $1.orderIndex }
-                .map(\.message)
-                .joined(separator: "; ")
-            return ([], message)
+        guard !answers.failures.isEmpty else {
+            return ([], nil)
         }
-
-        return ([], nil)
+        return ([], answers.orderedFailures.map(\.error.localizedDescription).joined(separator: "; "))
     }
 
     public func selectCandidate(
@@ -744,8 +968,143 @@ public actor LyricsService {
         }
 
         let userSelected = document.markingUserSelected(true)
-        await cache.saveLyrics(userSelected, for: track)
+        await cache.saveUserSelection(userSelected, for: track)
         return userSelected
+    }
+
+    /// Forgets a manual lyrics choice so the next lookup matches automatically again.
+    public func clearUserSelection(for track: Track) async {
+        await cache.removeUserSelection(for: track)
+        let importedURL = localLyricsDirectory.appendingPathComponent("\(track.diskCacheKey).lrc", isDirectory: false)
+        if FileManager.default.fileExists(atPath: importedURL.path) {
+            try? FileManager.default.removeItem(at: importedURL)
+        }
+    }
+
+    /// Imports raw `.lrc` (or plain) lyrics for `track`, pinning them as a user-selected `.local` document
+    /// in both the selections store and `localLyricsDirectory/{diskCacheKey}.lrc`.
+    public func importLocalLRC(_ rawLRC: String, for track: Track) async throws -> LyricsDocument {
+        let cleaned = rawLRC.replacingOccurrences(of: "\u{FEFF}", with: "")
+        guard !cleaned.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            throw LyricsProviderError.invalidResponse(provider: .local)
+        }
+
+        let document = Self.buildLocalDocument(from: cleaned, for: track, isUserSelected: true)
+        await cache.saveUserSelection(document, for: track)
+
+        let fm = FileManager.default
+        try fm.createDirectory(at: localLyricsDirectory, withIntermediateDirectories: true)
+        let targetURL = localLyricsDirectory.appendingPathComponent("\(track.diskCacheKey).lrc", isDirectory: false)
+        try Data(cleaned.utf8).write(to: targetURL, options: .atomic)
+        return document
+    }
+
+    /// Exports `document` as clean standard `.lrc` text.
+    public nonisolated func exportLRC(_ document: LyricsDocument) -> String {
+        LRCParser.serialize(document)
+    }
+
+    private func loadDiscoveredLocalLyrics(for track: Track) -> LyricsDocument? {
+        let fm = FileManager.default
+        guard fm.fileExists(atPath: localLyricsDirectory.path) else { return nil }
+
+        let baseDirPath = localLyricsDirectory.standardizedFileURL.path
+        let basePrefix = baseDirPath.hasSuffix("/") ? baseDirPath : baseDirPath + "/"
+
+        var candidates: [String] = ["\(track.diskCacheKey).lrc"]
+        let artist = track.artist.trimmingCharacters(in: .whitespacesAndNewlines)
+        let primaryArtist = track.primaryArtist.trimmingCharacters(in: .whitespacesAndNewlines)
+        let name = track.name.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanedName = track.cleanedName.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        func appendCandidate(stem rawStem: String) {
+            let safe = Self.sanitizeLocalFilenameStem(rawStem)
+            guard !safe.isEmpty else { return }
+            let fileName = "\(safe).lrc"
+            if !candidates.contains(fileName) {
+                candidates.append(fileName)
+            }
+        }
+
+        if !artist.isEmpty && !name.isEmpty {
+            appendCandidate(stem: "\(artist) - \(name)")
+        }
+        if !primaryArtist.isEmpty && !cleanedName.isEmpty {
+            appendCandidate(stem: "\(primaryArtist) - \(cleanedName)")
+        }
+        if !name.isEmpty {
+            appendCandidate(stem: name)
+        }
+        if !cleanedName.isEmpty {
+            appendCandidate(stem: cleanedName)
+        }
+
+        for fileName in candidates {
+            let fileURL = localLyricsDirectory.appendingPathComponent(fileName, isDirectory: false)
+            guard fileURL.standardizedFileURL.path.hasPrefix(basePrefix) else { continue }
+            guard fm.fileExists(atPath: fileURL.path) else { continue }
+            guard let data = try? Data(contentsOf: fileURL) else { continue }
+            let rawText = LRCParser.decodeText(from: data).replacingOccurrences(of: "\u{FEFF}", with: "")
+            guard !rawText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { continue }
+            return Self.buildLocalDocument(from: rawText, for: track, isUserSelected: false)
+        }
+
+        return nil
+    }
+
+    private static func buildLocalDocument(
+        from rawText: String,
+        for track: Track,
+        isUserSelected: Bool
+    ) -> LyricsDocument {
+        if LRCParser.isPureInstrumentalPlaceholder(rawText) {
+            return LyricsDocument(
+                trackID: track.id,
+                trackName: track.name,
+                artistName: track.artist,
+                provider: .local,
+                kind: .instrumental,
+                lines: [],
+                isUserSelected: isUserSelected
+            )
+        }
+
+        let parsed = LRCParser.parse(rawText)
+        if !parsed.lines.isEmpty {
+            return LyricsDocument(
+                trackID: track.id,
+                trackName: track.name,
+                artistName: track.artist,
+                provider: .local,
+                kind: .synced,
+                lines: parsed.lines,
+                plainText: rawText,
+                lrcOffset: parsed.offset,
+                isUserSelected: isUserSelected
+            )
+        }
+
+        return LyricsDocument(
+            trackID: track.id,
+            trackName: track.name,
+            artistName: track.artist,
+            provider: .local,
+            kind: .plain,
+            lines: [],
+            plainText: rawText,
+            isUserSelected: isUserSelected
+        )
+    }
+
+    private static let illegalFilenameCharacters = CharacterSet(charactersIn: "/:\\*?\"<>|\u{0000}\r\n")
+
+    private static func sanitizeLocalFilenameStem(_ raw: String) -> String {
+        let replaced = raw.unicodeScalars.map { illegalFilenameCharacters.contains($0) ? "_" : Character($0) }
+        var stem = String(replaced).trimmingCharacters(in: .whitespacesAndNewlines)
+        while stem.hasPrefix(".") {
+            stem.removeFirst()
+        }
+        return stem.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
     public func loadUserOffset(for track: Track) async -> TimeInterval {

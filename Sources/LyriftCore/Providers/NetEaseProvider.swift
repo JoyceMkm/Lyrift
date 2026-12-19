@@ -7,36 +7,16 @@ public final class NetEaseProvider: LyricsProvider {
     private let userAgent = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Safari/605.1.15"
     private let cookieHeader = "os=pc; appver=2.9.7; channel=netease"
 
+    private static let formAllowedCharacters = CharacterSet(
+        charactersIn: "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_.~"
+    )
+
     public init(session: URLSession? = nil) {
         self.session = session ?? LyricsURLSessionFactory.shared
     }
 
     public func fetchLyrics(for track: Track) async throws -> LyricsDocument? {
-        let titleVariants = Self.resolvedTitleVariants(for: track)
-        let artist = (track.primaryArtist.isEmpty ? track.artist : track.primaryArtist)
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-
-        var queries: [String] = []
-        var seenQueries: Set<String> = []
-        func appendQuery(_ raw: String) {
-            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !trimmed.isEmpty else { return }
-            let key = trimmed.lowercased()
-            if seenQueries.insert(key).inserted {
-                queries.append(trimmed)
-            }
-        }
-
-        if !artist.isEmpty {
-            for variant in titleVariants {
-                appendQuery("\(variant) \(artist)")
-            }
-        }
-        // Fallback to title-only search across variants (protected by LyricsMatcher's strict rules).
-        for variant in titleVariants {
-            appendQuery(variant)
-        }
-
+        let queries = Self.buildSearchQueries(for: track, maxCount: 4)
         guard !queries.isEmpty else { return nil }
 
         var ranked: [NetEaseSong] = []
@@ -54,32 +34,82 @@ public final class NetEaseProvider: LyricsProvider {
         var instrumentalFallback: LyricsDocument?
         var plainFallback: LyricsDocument?
 
-        // Inspect up to top 4 matching songs in case earlier matches lack synced lyrics.
-        for song in ranked.prefix(4) {
-            do {
-                guard let lyricResponse = try await fetchSongLyric(songID: song.id) else { continue }
-                guard let doc = Self.convertLyricResponse(lyricResponse, for: track) else { continue }
-                switch doc.kind {
-                case .synced:
-                    return doc
-                case .instrumental:
-                    if instrumentalFallback == nil {
-                        instrumentalFallback = doc
+        // Inspect up to top 4 matching songs in concurrent batches of 2 so synced hits finish fast.
+        let candidates = Array(ranked.prefix(4))
+        var batchStart = 0
+        while batchStart < candidates.count {
+            let batchEnd = min(batchStart + 2, candidates.count)
+            let batch = Array(candidates[batchStart..<batchEnd])
+            batchStart = batchEnd
+
+            let outcomes = await fetchLyricBatch(batch, for: track)
+            var firstError: Error?
+
+            for outcome in outcomes {
+                switch outcome {
+                case let .success(doc):
+                    guard let doc else { continue }
+                    switch doc.kind {
+                    case .synced:
+                        return doc
+                    case .instrumental:
+                        if instrumentalFallback == nil {
+                            instrumentalFallback = doc
+                        }
+                    case .plain:
+                        if plainFallback == nil {
+                            plainFallback = doc
+                        }
                     }
-                case .plain:
-                    if plainFallback == nil {
-                        plainFallback = doc
+                case let .failure(error):
+                    if firstError == nil {
+                        firstError = error
                     }
                 }
-            } catch {
-                if let fallback = instrumentalFallback ?? plainFallback {
-                    return fallback
-                }
+            }
+
+            if let error = firstError, instrumentalFallback == nil && plainFallback == nil {
                 throw error
             }
         }
 
         return instrumentalFallback ?? plainFallback
+    }
+
+    private func fetchLyricBatch(_ songs: [NetEaseSong], for track: Track) async -> [Result<LyricsDocument?, Error>] {
+        if songs.count == 1, let song = songs.first {
+            do {
+                let doc = try await fetchAndConvertSong(song, for: track)
+                return [.success(doc)]
+            } catch {
+                return [.failure(error)]
+            }
+        }
+
+        return await withTaskGroup(of: (Int, Result<LyricsDocument?, Error>).self) { group in
+            for (index, song) in songs.enumerated() {
+                group.addTask {
+                    do {
+                        let doc = try await self.fetchAndConvertSong(song, for: track)
+                        return (index, .success(doc))
+                    } catch {
+                        return (index, .failure(error))
+                    }
+                }
+            }
+
+            var results = Array<Result<LyricsDocument?, Error>>(repeating: .success(nil), count: songs.count)
+            for await (index, outcome) in group {
+                results[index] = outcome
+            }
+            return results
+        }
+    }
+
+    private func fetchAndConvertSong(_ song: NetEaseSong, for track: Track) async throws -> LyricsDocument? {
+        guard let lyricResponse = try await fetchSongLyric(songID: song.id) else { return nil }
+        return Self.convertLyricResponse(lyricResponse, for: track)?
+            .withSourceDuration(song.duration.flatMap { $0 > 0 ? Double($0) / 1000.0 : nil })
     }
 
     public func searchCandidates(query: String, for track: Track) async throws -> [LyricsSearchCandidate] {
@@ -133,7 +163,7 @@ public final class NetEaseProvider: LyricsProvider {
         guard let response = try await fetchSongLyric(songID: songID) else {
             return nil
         }
-        return Self.convertLyricResponse(response, for: track)
+        return Self.convertLyricResponse(response, for: track)?.withSourceDuration(candidate.duration)
     }
 
     private func searchSongs(query: String) async throws -> [NetEaseSong] {
@@ -146,22 +176,23 @@ public final class NetEaseProvider: LyricsProvider {
         request.setValue(cookieHeader, forHTTPHeaderField: "Cookie")
         request.setValue("application/x-www-form-urlencoded; charset=UTF-8", forHTTPHeaderField: "Content-Type")
 
-        var form = URLComponents()
-        form.queryItems = [
-            URLQueryItem(name: "s", value: query),
-            URLQueryItem(name: "type", value: "1"),
-            URLQueryItem(name: "offset", value: "0"),
-            URLQueryItem(name: "total", value: "true"),
-            URLQueryItem(name: "limit", value: "15")
-        ]
-        request.httpBody = form.percentEncodedQuery?.data(using: .utf8)
+        request.httpBody = Self.encodeFormBody([
+            ("s", query),
+            ("type", "1"),
+            ("offset", "0"),
+            ("total", "true"),
+            ("limit", "15")
+        ])
 
         let (data, response) = try await session.data(for: request)
         guard let http = response as? HTTPURLResponse else {
             throw LyricsProviderError.invalidResponse(provider: .netease)
         }
-        guard http.statusCode == 200 else {
+        if http.statusCode == 429 || (500...599).contains(http.statusCode) {
             throw LyricsProviderError.httpError(provider: .netease, statusCode: http.statusCode)
+        }
+        guard http.statusCode == 200 else {
+            return []
         }
 
         let decoded = try JSONDecoder().decode(NetEaseSearchResponse.self, from: data)
@@ -175,8 +206,10 @@ public final class NetEaseProvider: LyricsProvider {
         var components = URLComponents(string: "https://music.163.com/api/song/lyric")!
         components.queryItems = [
             URLQueryItem(name: "id", value: String(songID)),
-            URLQueryItem(name: "lv", value: "1"),
-            URLQueryItem(name: "tv", value: "1")
+            URLQueryItem(name: "lv", value: "-1"),
+            URLQueryItem(name: "tv", value: "-1"),
+            URLQueryItem(name: "rv", value: "-1"),
+            URLQueryItem(name: "yv", value: "-1")
         ]
         guard let url = components.url else { return nil }
 
@@ -189,8 +222,11 @@ public final class NetEaseProvider: LyricsProvider {
         guard let http = response as? HTTPURLResponse else {
             throw LyricsProviderError.invalidResponse(provider: .netease)
         }
-        guard http.statusCode == 200 else {
+        if http.statusCode == 429 || (500...599).contains(http.statusCode) {
             throw LyricsProviderError.httpError(provider: .netease, statusCode: http.statusCode)
+        }
+        guard http.statusCode == 200 else {
+            return nil
         }
 
         let decoded = try JSONDecoder().decode(NetEaseLyricResponse.self, from: data)
@@ -198,6 +234,57 @@ public final class NetEaseProvider: LyricsProvider {
             throw LyricsProviderError.apiError(provider: .netease, code: code, message: decoded.msg ?? decoded.message)
         }
         return decoded
+    }
+
+    internal static func encodeFormBody(_ parameters: [(String, String)]) -> Data {
+        let encoded = parameters.map { key, value in
+            let encodedKey = key.addingPercentEncoding(withAllowedCharacters: formAllowedCharacters) ?? key
+            let encodedValue = value.addingPercentEncoding(withAllowedCharacters: formAllowedCharacters) ?? value
+            return "\(encodedKey)=\(encodedValue)"
+        }.joined(separator: "&")
+        return Data(encoded.utf8)
+    }
+
+    internal static func buildSearchQueries(for track: Track, maxCount: Int) -> [String] {
+        let titleVariants = resolvedTitleVariants(for: track)
+        guard let primary = titleVariants.first else { return [] }
+        let broadest = titleVariants.last ?? primary
+        let artist = (track.primaryArtist.isEmpty ? track.artist : track.primaryArtist)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+
+        var queries: [String] = []
+        var seen: Set<String> = []
+        func appendQuery(_ raw: String) {
+            guard queries.count < maxCount else { return }
+            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { return }
+            let key = trimmed.lowercased()
+            if seen.insert(key).inserted {
+                queries.append(trimmed)
+            }
+        }
+
+        if !artist.isEmpty {
+            appendQuery("\(primary) \(artist)")
+            if broadest != primary {
+                appendQuery("\(broadest) \(artist)")
+            }
+            // Title-only search with broadest (stripped/simplified) variant unlocks cross-script artist matching.
+            appendQuery(broadest)
+            for variant in titleVariants where variant != broadest {
+                appendQuery(variant)
+            }
+        } else {
+            appendQuery(primary)
+            if broadest != primary {
+                appendQuery(broadest)
+            }
+            for variant in titleVariants {
+                appendQuery(variant)
+            }
+        }
+
+        return queries
     }
 
     public static func rankSongs(_ songs: [NetEaseSong], for track: Track) -> [NetEaseSong] {
@@ -262,7 +349,35 @@ public final class NetEaseProvider: LyricsProvider {
             )
         }
 
-        guard let rawLRC = response.lrc?.lyric,
+        let translationLRC = response.tlyric?.lyric
+        let romanizationLRC = response.romalrc?.lyric
+        let rawLRC = response.lrc?.lyric
+
+        // Prefer word-timed YRC when available and valid, merged with translation + romanization.
+        if let rawYRC = response.yrc?.lyric,
+           !rawYRC.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+           let parsedYRC = KRCParser.parseNetEaseYRC(
+               rawYRC,
+               translationLRC: translationLRC,
+               romanizationLRC: romanizationLRC
+           )
+        {
+            let plainFallback = (rawLRC?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false)
+                ? rawLRC
+                : parsedYRC.lines.map(\.text).joined(separator: "\n")
+            return LyricsDocument(
+                trackID: track.id,
+                trackName: track.name,
+                artistName: track.artist,
+                provider: .netease,
+                kind: .synced,
+                lines: parsedYRC.lines,
+                plainText: plainFallback,
+                lrcOffset: parsedYRC.offset
+            )
+        }
+
+        guard let rawLRC,
               !rawLRC.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         else {
             return nil
@@ -279,7 +394,11 @@ public final class NetEaseProvider: LyricsProvider {
             )
         }
 
-        let parsed = LRCParser.parse(primaryLRC: rawLRC, translationLRC: response.tlyric?.lyric)
+        let parsed = LRCParser.parse(
+            primaryLRC: rawLRC,
+            translationLRC: translationLRC,
+            romanizationLRC: romanizationLRC
+        )
         if !parsed.lines.isEmpty {
             return LyricsDocument(
                 trackID: track.id,
@@ -435,6 +554,8 @@ public struct NetEaseLyricResponse: Decodable, Sendable {
     public let uncollected: Bool?
     public let lrc: NetEaseLyricPayload?
     public let tlyric: NetEaseLyricPayload?
+    public let romalrc: NetEaseLyricPayload?
+    public let yrc: NetEaseLyricPayload?
 
     public init(
         code: Int? = nil,
@@ -443,7 +564,9 @@ public struct NetEaseLyricResponse: Decodable, Sendable {
         nolyric: Bool? = nil,
         uncollected: Bool? = nil,
         lrc: NetEaseLyricPayload? = nil,
-        tlyric: NetEaseLyricPayload? = nil
+        tlyric: NetEaseLyricPayload? = nil,
+        romalrc: NetEaseLyricPayload? = nil,
+        yrc: NetEaseLyricPayload? = nil
     ) {
         self.code = code
         self.msg = msg
@@ -452,6 +575,8 @@ public struct NetEaseLyricResponse: Decodable, Sendable {
         self.uncollected = uncollected
         self.lrc = lrc
         self.tlyric = tlyric
+        self.romalrc = romalrc
+        self.yrc = yrc
     }
 }
 
