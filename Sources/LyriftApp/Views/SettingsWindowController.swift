@@ -33,11 +33,23 @@ enum SettingsTab: String, CaseIterable, Identifiable {
         }
     }
 
+    var shortcutNumber: Int {
+        switch self {
+        case .appearance: return 1
+        case .overlay: return 2
+        case .general: return 3
+        }
+    }
+
+    var toolTip: String {
+        "\(title) (⌘\(shortcutNumber))"
+    }
+
     var preferredContentHeight: CGFloat {
         switch self {
-        case .appearance: return 600
-        case .overlay: return 440
-        case .general: return 500
+        case .appearance: return 640
+        case .overlay: return 500
+        case .general: return 620
         }
     }
 
@@ -57,6 +69,8 @@ final class SettingsNavigationState {
 @MainActor
 final class SettingsWindowController: NSObject, NSWindowDelegate, NSToolbarDelegate {
     static let windowWidth: CGFloat = 520
+    private static let screenVerticalMargin: CGFloat = 24
+    private static let minClampedFrameHeight: CGFloat = 300
 
     private let model: AppModel
     private let navigationState = SettingsNavigationState()
@@ -73,11 +87,15 @@ final class SettingsWindowController: NSObject, NSWindowDelegate, NSToolbarDeleg
     }
 
     func show() {
+        // Sync overlay preview gating BEFORE setting `isSettingsWindowOpen = true` so reopening
+        // directly to the General tab never flashes a hidden desktop overlay for a frame.
+        syncOverlayPreviewPreference()
         // Opening the window refreshes Launch at Login status via `AppModel.isSettingsWindowOpen`.
         model.isSettingsWindowOpen = true
 
         if let window {
             refreshToolbarAppearance(on: window)
+            resizeWindow(for: navigationState.selectedTab, animated: false)
             NSApp.activate(ignoringOtherApps: true)
             window.makeKeyAndOrderFront(nil)
             return
@@ -99,16 +117,19 @@ final class SettingsWindowController: NSObject, NSWindowDelegate, NSToolbarDeleg
         window.isReleasedWhenClosed = false
         window.delegate = self
 
-        let initialSize = NSSize(
-            width: Self.windowWidth,
-            height: navigationState.selectedTab.preferredContentHeight
+        let targetScreen = screen(forSavedTopLeft: lastWindowTopLeft)
+        let initialFrameSize = clampedFrameSize(
+            for: navigationState.selectedTab,
+            on: window,
+            screen: targetScreen
         )
-        window.setContentSize(initialSize)
+        window.setFrame(NSRect(origin: window.frame.origin, size: initialFrameSize), display: false)
 
         if let savedTopLeft = lastWindowTopLeft {
-            positionWindow(window, atTopLeft: savedTopLeft)
+            positionWindow(window, atTopLeft: savedTopLeft, screen: targetScreen)
         } else {
             window.center()
+            clampWindowOriginToVisibleFrame(window, screen: targetScreen)
         }
 
         self.window = window
@@ -123,6 +144,7 @@ final class SettingsWindowController: NSObject, NSWindowDelegate, NSToolbarDeleg
     func selectTab(_ tab: SettingsTab, animated: Bool = true) {
         let didChange = navigationState.selectedTab != tab
         navigationState.selectedTab = tab
+        syncOverlayPreviewPreference()
 
         if let window {
             window.toolbar?.selectedItemIdentifier = tab.toolbarItemIdentifier
@@ -140,6 +162,10 @@ final class SettingsWindowController: NSObject, NSWindowDelegate, NSToolbarDeleg
         }
     }
 
+    private func syncOverlayPreviewPreference() {
+        model.settingsForceOverlayPreview = (navigationState.selectedTab != .general)
+    }
+
     func windowDidBecomeKey(_ notification: Notification) {
         // The user may be coming back from approving the login item in System Settings.
         model.refreshLaunchAtLoginStatus()
@@ -151,6 +177,7 @@ final class SettingsWindowController: NSObject, NSWindowDelegate, NSToolbarDeleg
     }
 
     func windowDidDeminiaturize(_ notification: Notification) {
+        syncOverlayPreviewPreference()
         model.isSettingsWindowOpen = true
     }
 
@@ -177,7 +204,10 @@ final class SettingsWindowController: NSObject, NSWindowDelegate, NSToolbarDeleg
             // Without the color wells it edits, the panel would linger on screen and do nothing.
             NSColorPanel.shared.close()
         }
+        // Clear `isSettingsWindowOpen` BEFORE resetting `settingsForceOverlayPreview` so closing
+        // from the General tab never briefly pops a hidden overlay open.
         model.isSettingsWindowOpen = false
+        model.settingsForceOverlayPreview = true
     }
 
     // MARK: - Toolbar Setup & Delegate
@@ -198,7 +228,7 @@ final class SettingsWindowController: NSObject, NSWindowDelegate, NSToolbarDeleg
                 if let tab = SettingsTab.from(toolbarItemIdentifier: item.itemIdentifier) {
                     item.label = tab.title
                     item.paletteLabel = tab.title
-                    item.toolTip = tab.title
+                    item.toolTip = tab.toolTip
                 }
             }
         }
@@ -237,7 +267,7 @@ final class SettingsWindowController: NSObject, NSWindowDelegate, NSToolbarDeleg
         let item = NSToolbarItem(itemIdentifier: itemIdentifier)
         item.label = tab.title
         item.paletteLabel = tab.title
-        item.toolTip = tab.title
+        item.toolTip = tab.toolTip
         item.image = NSImage(systemSymbolName: tab.symbolName, accessibilityDescription: tab.title)
         item.target = self
         item.action = #selector(handleToolbarSelection(_:))
@@ -246,13 +276,70 @@ final class SettingsWindowController: NSObject, NSWindowDelegate, NSToolbarDeleg
 
     // MARK: - Top-Left-Anchored Window Positioning & Resizing
 
-    private func positionWindow(_ window: NSWindow, atTopLeft topLeft: NSPoint) {
-        let frameSize = window.frame.size
-        var origin = NSPoint(x: topLeft.x, y: topLeft.y - frameSize.height)
+    private func screen(forSavedTopLeft topLeft: NSPoint?) -> NSScreen? {
+        if let topLeft {
+            if let matched = NSScreen.screens.first(where: { screen in
+                screen.frame.contains(NSPoint(x: topLeft.x + 20, y: topLeft.y - 20))
+            }) {
+                return matched
+            }
+        }
+        return NSScreen.main ?? NSScreen.screens.first
+    }
 
-        let targetScreen = NSScreen.screens.first(where: { screen in
-            screen.frame.contains(NSPoint(x: topLeft.x + 20, y: topLeft.y - 20))
-        }) ?? NSScreen.main ?? NSScreen.screens.first
+    private func clampedFrameSize(
+        for tab: SettingsTab,
+        on window: NSWindow,
+        screen: NSScreen?
+    ) -> NSSize {
+        let targetContentSize = NSSize(width: Self.windowWidth, height: tab.preferredContentHeight)
+        var targetFrameSize = window.frameRect(
+            forContentRect: NSRect(origin: .zero, size: targetContentSize)
+        ).size
+
+        if let visibleFrame = (screen ?? window.screen ?? NSScreen.main ?? NSScreen.screens.first)?.visibleFrame {
+            let maxFrameHeight = max(
+                Self.minClampedFrameHeight,
+                floor(visibleFrame.height - Self.screenVerticalMargin)
+            )
+            targetFrameSize.height = min(targetFrameSize.height, maxFrameHeight)
+        }
+
+        return targetFrameSize
+    }
+
+    private func clampWindowOriginToVisibleFrame(_ window: NSWindow, screen: NSScreen?) {
+        guard let visibleFrame = (screen ?? window.screen ?? NSScreen.main ?? NSScreen.screens.first)?.visibleFrame else {
+            return
+        }
+        let frame = window.frame
+        let maxX = max(visibleFrame.minX, visibleFrame.maxX - frame.width)
+        let maxY = max(visibleFrame.minY, visibleFrame.maxY - frame.height)
+        let clampedOrigin = NSPoint(
+            x: min(max(frame.origin.x, visibleFrame.minX), maxX),
+            y: min(max(frame.origin.y, visibleFrame.minY), maxY)
+        )
+        if abs(clampedOrigin.x - frame.origin.x) > 0.5 || abs(clampedOrigin.y - frame.origin.y) > 0.5 {
+            window.setFrameOrigin(clampedOrigin)
+        }
+    }
+
+    private func positionWindow(_ window: NSWindow, atTopLeft topLeft: NSPoint, screen: NSScreen? = nil) {
+        let targetScreen = screen ?? self.screen(forSavedTopLeft: topLeft)
+        var frameSize = window.frame.size
+
+        if let visibleFrame = targetScreen?.visibleFrame {
+            let maxFrameHeight = max(
+                Self.minClampedFrameHeight,
+                floor(visibleFrame.height - Self.screenVerticalMargin)
+            )
+            if frameSize.height > maxFrameHeight {
+                frameSize.height = maxFrameHeight
+                window.setFrame(NSRect(origin: window.frame.origin, size: frameSize), display: false)
+            }
+        }
+
+        var origin = NSPoint(x: topLeft.x, y: topLeft.y - frameSize.height)
 
         if let visibleFrame = targetScreen?.visibleFrame {
             let maxX = max(visibleFrame.minX, visibleFrame.maxX - frameSize.width)
@@ -267,17 +354,9 @@ final class SettingsWindowController: NSObject, NSWindowDelegate, NSToolbarDeleg
     private func resizeWindow(for tab: SettingsTab, animated: Bool) {
         guard let window else { return }
 
-        let targetContentSize = NSSize(width: Self.windowWidth, height: tab.preferredContentHeight)
-        let targetFrameSize = window.frameRect(
-            forContentRect: NSRect(origin: .zero, size: targetContentSize)
-        ).size
+        let targetScreen = window.screen ?? NSScreen.main ?? NSScreen.screens.first
+        let targetFrameSize = clampedFrameSize(for: tab, on: window, screen: targetScreen)
         let currentFrame = window.frame
-
-        guard abs(currentFrame.width - targetFrameSize.width) > 0.5
-            || abs(currentFrame.height - targetFrameSize.height) > 0.5
-        else {
-            return
-        }
 
         let deltaHeight = targetFrameSize.height - currentFrame.height
         var newOrigin = NSPoint(
@@ -285,13 +364,22 @@ final class SettingsWindowController: NSObject, NSWindowDelegate, NSToolbarDeleg
             y: currentFrame.origin.y - deltaHeight
         )
 
-        if let visibleFrame = (window.screen ?? NSScreen.main)?.visibleFrame,
-           newOrigin.y < visibleFrame.minY
-        {
-            newOrigin.y = min(visibleFrame.maxY - targetFrameSize.height, visibleFrame.minY + 12)
+        if let visibleFrame = targetScreen?.visibleFrame {
+            let maxX = max(visibleFrame.minX, visibleFrame.maxX - targetFrameSize.width)
+            let maxY = max(visibleFrame.minY, visibleFrame.maxY - targetFrameSize.height)
+            newOrigin.x = min(max(newOrigin.x, visibleFrame.minX), maxX)
+            newOrigin.y = min(max(newOrigin.y, visibleFrame.minY), maxY)
         }
 
         let newFrame = NSRect(origin: newOrigin, size: targetFrameSize)
+        guard abs(currentFrame.origin.x - newFrame.origin.x) > 0.5
+            || abs(currentFrame.origin.y - newFrame.origin.y) > 0.5
+            || abs(currentFrame.width - newFrame.width) > 0.5
+            || abs(currentFrame.height - newFrame.height) > 0.5
+        else {
+            return
+        }
+
         let shouldAnimate = animated && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
 
         if shouldAnimate {

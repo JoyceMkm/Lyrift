@@ -2,6 +2,16 @@ import AppKit
 import LyriftCore
 import SwiftUI
 
+// MARK: - Luminance Helper
+
+extension RGBAColor {
+    /// Rec. 709 relative luminance in `[0, 1]`, shared across Settings swatches, preset cards,
+    /// and the live preview glass surface so contrast decisions match the floating overlay.
+    var relativeLuminance: Double {
+        0.2126 * red + 0.7152 * green + 0.0722 * blue
+    }
+}
+
 // MARK: - Style Preset Mini Card
 
 struct StylePresetCard: View {
@@ -11,6 +21,24 @@ struct StylePresetCard: View {
 
     @State private var isHovered = false
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    private var isLightGlassCard: Bool {
+        preset.backdropStyle == .frostedPill && preset.primaryColor.relativeLuminance < 0.42
+    }
+
+    private var isBrightCardSurface: Bool {
+        preset.isLightAppearance || isLightGlassCard
+    }
+
+    private var accentCheckmarkInk: Color {
+        guard let srgb = NSColor.controlAccentColor.usingColorSpace(.sRGB) else {
+            return .white
+        }
+        let lum = 0.2126 * Double(srgb.redComponent)
+            + 0.7152 * Double(srgb.greenComponent)
+            + 0.0722 * Double(srgb.blueComponent)
+        return lum >= 0.62 ? Color(red: 0.11, green: 0.12, blue: 0.15, opacity: 0.90) : .white
+    }
 
     private var previewGradient: LinearGradient {
         switch preset {
@@ -46,7 +74,7 @@ struct StylePresetCard: View {
             )
         case .lightFrosted:
             return LinearGradient(
-                colors: [Color(red: 0.86, green: 0.89, blue: 0.94), Color(red: 0.94, green: 0.95, blue: 0.98)],
+                colors: [Color(red: 0.78, green: 0.85, blue: 0.95), Color(red: 0.90, green: 0.88, blue: 0.96)],
                 startPoint: .topLeading,
                 endPoint: .bottomTrailing
             )
@@ -80,19 +108,36 @@ struct StylePresetCard: View {
                     .background {
                         if preset.backdropStyle == .frostedPill {
                             let miniPill = RoundedRectangle(cornerRadius: 7, style: .continuous)
-                            ZStack {
-                                miniPill.fill(Color.black.opacity(preset.backdropOpacity * 0.56))
-                                miniPill.fill(
-                                    LinearGradient(
-                                        colors: [Color.white.opacity(0.16), .clear],
-                                        startPoint: .top,
-                                        endPoint: .center
+                            if isLightGlassCard {
+                                ZStack {
+                                    miniPill.fill(Color.white.opacity(min(0.92, preset.backdropOpacity * 0.94)))
+                                    miniPill.fill(
+                                        LinearGradient(
+                                            colors: [Color.white.opacity(0.55), .clear],
+                                            startPoint: .top,
+                                            endPoint: .center
+                                        )
                                     )
+                                }
+                                .overlay(
+                                    miniPill.strokeBorder(Color.black.opacity(0.16), lineWidth: 0.65)
+                                )
+                                .shadow(color: .black.opacity(0.10), radius: 2.5, x: 0, y: 1)
+                            } else {
+                                ZStack {
+                                    miniPill.fill(Color.black.opacity(preset.backdropOpacity * 0.56))
+                                    miniPill.fill(
+                                        LinearGradient(
+                                            colors: [Color.white.opacity(0.16), .clear],
+                                            startPoint: .top,
+                                            endPoint: .center
+                                        )
+                                    )
+                                }
+                                .overlay(
+                                    miniPill.strokeBorder(Color.white.opacity(0.28), lineWidth: 0.6)
                                 )
                             }
-                            .overlay(
-                                miniPill.strokeBorder(Color.white.opacity(0.28), lineWidth: 0.6)
-                            )
                         }
                     }
                 }
@@ -102,7 +147,9 @@ struct StylePresetCard: View {
                     swatchShape.strokeBorder(
                         isSelected
                             ? Color.accentColor
-                            : (isHovered ? Color.primary.opacity(0.26) : Color.primary.opacity(0.12)),
+                            : (isBrightCardSurface
+                                ? Color.black.opacity(isHovered ? 0.30 : 0.16)
+                                : (isHovered ? Color.primary.opacity(0.26) : Color.primary.opacity(0.14))),
                         lineWidth: isSelected ? 2 : 0.75
                     )
                 )
@@ -111,9 +158,14 @@ struct StylePresetCard: View {
                         ZStack {
                             Circle()
                                 .fill(Color.accentColor)
+                            Circle()
+                                .strokeBorder(
+                                    isBrightCardSurface ? Color.black.opacity(0.16) : Color.white.opacity(0.28),
+                                    lineWidth: 0.6
+                                )
                             Image(systemName: "checkmark")
                                 .font(.system(size: 7.5, weight: .bold))
-                                .foregroundStyle(.white)
+                                .foregroundStyle(accentCheckmarkInk)
                         }
                         .frame(width: 14, height: 14)
                         .shadow(color: .black.opacity(0.22), radius: 2, x: 0, y: 1)
@@ -154,6 +206,10 @@ struct ColorSwatchButton: View {
     @State private var isHovered = false
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
+    private var isBrightSwatch: Bool {
+        preset.rgba.relativeLuminance >= 0.55
+    }
+
     var body: some View {
         Button(action: action) {
             ZStack {
@@ -170,7 +226,7 @@ struct ColorSwatchButton: View {
                         Circle()
                             .fill(
                                 LinearGradient(
-                                    colors: [Color.white.opacity(0.35), .clear],
+                                    colors: [Color.white.opacity(isBrightSwatch ? 0.22 : 0.35), .clear],
                                     startPoint: .top,
                                     endPoint: .center
                                 )
@@ -180,8 +236,10 @@ struct ColorSwatchButton: View {
                         Circle()
                             .strokeBorder(
                                 isSelected
-                                    ? Color.white.opacity(0.85)
-                                    : (isHovered ? Color.primary.opacity(0.36) : Color.primary.opacity(0.18)),
+                                    ? (isBrightSwatch ? Color.black.opacity(0.26) : Color.white.opacity(0.85))
+                                    : (isBrightSwatch
+                                        ? Color.black.opacity(isHovered ? 0.36 : 0.20)
+                                        : Color.white.opacity(isHovered ? 0.42 : 0.22)),
                                 lineWidth: isSelected ? 1.2 : 0.75
                             )
                     )
@@ -190,7 +248,11 @@ struct ColorSwatchButton: View {
                 if isSelected {
                     Image(systemName: "checkmark")
                         .font(.system(size: 9, weight: .bold))
-                        .foregroundStyle(Color.black.opacity(0.72))
+                        .foregroundStyle(
+                            isBrightSwatch
+                                ? Color(red: 0.11, green: 0.12, blue: 0.15, opacity: 0.84)
+                                : Color.white.opacity(0.95)
+                        )
                         .transition(.scale.combined(with: .opacity))
                 }
             }
