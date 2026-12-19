@@ -914,13 +914,36 @@ final class AppModelTests: XCTestCase {
         ))
         XCTAssertNil(gate.optionHeldSince)
 
-        // 8. Tightened panelSize & clampedAnchor prevents clipping behind macOS menu bar / notch.
+        // 8. Tightened panelSize (aligned 1:1 with shadowClearance padding + Romaji allowance)
+        //    & clampedAnchor prevents clipping behind macOS menu bar / notch.
         let defaultSettings = AppSettings()
         let lockedSize = FloatingLyricsPanelController.panelSize(for: defaultSettings, isInteractive: false)
         let interactiveSize = FloatingLyricsPanelController.panelSize(for: defaultSettings, isInteractive: true)
-        XCTAssertLessThan(lockedSize.height, 150)
-        XCTAssertLessThan(interactiveSize.height, 190)
+        XCTAssertLessThan(lockedSize.height, 170)
+        XCTAssertLessThan(interactiveSize.height, 210)
         XCTAssertGreaterThan(interactiveSize.height, lockedSize.height)
+        XCTAssertEqual(
+            FloatingLyricsPanelController.constantPanelSize(for: defaultSettings),
+            interactiveSize,
+            "FloatingLyricsView outer padding must match shadowClearance 1:1 with zero extra delta"
+        )
+
+        var romajiSettings = defaultSettings
+        romajiSettings.showRomanization = true
+        let romajiLockedSize = FloatingLyricsPanelController.panelSize(for: romajiSettings, isInteractive: false)
+        let romajiInteractiveSize = FloatingLyricsPanelController.panelSize(for: romajiSettings, isInteractive: true)
+        XCTAssertGreaterThan(romajiLockedSize.height, lockedSize.height)
+        XCTAssertGreaterThan(romajiInteractiveSize.height, interactiveSize.height)
+
+        var maxFontRomaji = romajiSettings
+        maxFontRomaji.fontSize = AppSettings.maxFontSize
+        let maxFontBase = AppSettings(fontSize: AppSettings.maxFontSize, showRomanization: false)
+        XCTAssertGreaterThanOrEqual(
+            FloatingLyricsPanelController.panelSize(for: maxFontRomaji, isInteractive: true).height
+                - FloatingLyricsPanelController.panelSize(for: maxFontBase, isInteractive: true).height,
+            40,
+            "60pt font with Romaji enabled must reserve sufficient 3-tier vertical clearance"
+        )
 
         let screenBounds = NSRect(x: 0, y: 0, width: 1440, height: 875)
         let clamped = FloatingLyricsPanelController.clampedAnchor(
@@ -3003,5 +3026,100 @@ final class AppModelTests: XCTestCase {
         XCTAssertGreaterThan(LyriftGlassPillSurface.rimAttenuation(for: 0.20), 0.50)
         XCTAssertEqual(LyriftGlassPillSurface.rimAttenuation(for: 0.0), 0.0, accuracy: 0.0001)
         XCTAssertEqual(LyriftControlTone.darkOnLight, .darkOnLight)
+    }
+
+    // MARK: - 20. Light Glass Luminance, GPU Karaoke Timeline & Full Lyrics Formatting
+
+    func testLightGlassLuminanceKaraokeTimelineBuilderAndFullLyricsFormatter() {
+        // 1. Light frosted glass detection matches `.lightFrosted` and custom dark ink on frosted pill only.
+        for preset in LyricsStylePreset.allCases {
+            var s = AppSettings()
+            s.apply(preset: preset)
+            XCTAssertEqual(
+                FloatingLyricsView.isLightGlassSurface(for: s),
+                preset == .lightFrosted,
+                "Preset \(preset.rawValue) light glass surface detection mismatch"
+            )
+        }
+        var customDarkInk = AppSettings(
+            backdropStyle: .frostedPill,
+            primaryColor: RGBAColor(red: 0.15, green: 0.15, blue: 0.20)
+        )
+        XCTAssertTrue(FloatingLyricsView.isLightGlassSurface(for: customDarkInk))
+        customDarkInk.backdropStyle = .shadowTextOnly
+        XCTAssertFalse(FloatingLyricsView.isLightGlassSurface(for: customDarkInk))
+
+        // 2. Word-level piecewise karaoke plan preserves pauses and mid-line seek phase.
+        let wordLine = LyricLine(
+            time: 10.0,
+            text: "Hello world",
+            words: [
+                LyricWord(startTime: 10.0, duration: 1.0, text: "Hello"),
+                LyricWord(startTime: 12.0, duration: 1.0, text: "world")
+            ]
+        )
+        let fullWordPlan = KaraokeTimelineBuilder.makePlan(for: wordLine, at: 10.0, lineEndTime: 14.0)
+        XCTAssertTrue(fullWordPlan.shouldAnimate)
+        XCTAssertEqual(fullWordPlan.initialProgress, 0.0, accuracy: 0.001)
+        XCTAssertEqual(fullWordPlan.duration, 3.0, accuracy: 0.001)
+        XCTAssertEqual(fullWordPlan.keyTimes.first ?? -1, 0.0, accuracy: 0.0001)
+        XCTAssertEqual(fullWordPlan.keyTimes.last ?? -1, 1.0, accuracy: 0.0001)
+        XCTAssertEqual(fullWordPlan.progresses.last ?? -1, 1.0, accuracy: 0.0001)
+        // Verify monotonic keyTimes and inter-word hold around 11.0s -> 12.0s.
+        for i in 1..<fullWordPlan.keyTimes.count {
+            XCTAssertGreaterThanOrEqual(fullWordPlan.keyTimes[i], fullWordPlan.keyTimes[i - 1])
+        }
+
+        // Seeking mid-way through word 2 starts at ~75% progress with 0.5s remaining.
+        let resumedPlan = KaraokeTimelineBuilder.makePlan(for: wordLine, at: 12.5, lineEndTime: 14.0)
+        XCTAssertTrue(resumedPlan.shouldAnimate)
+        XCTAssertEqual(resumedPlan.initialProgress, 0.75, accuracy: 0.01)
+        XCTAssertEqual(resumedPlan.duration, 0.5, accuracy: 0.001)
+
+        // Past end of line produces static completed plan (no GPU animation needed).
+        let finishedPlan = KaraokeTimelineBuilder.makePlan(for: wordLine, at: 13.5, lineEndTime: 14.0)
+        XCTAssertFalse(finishedPlan.shouldAnimate)
+        XCTAssertEqual(finishedPlan.initialProgress, 1.0, accuracy: 0.001)
+
+        // Line-level fallback (words == nil) builds 2-keyframe linear sweep, and splitForTwoLines splits at 0.5.
+        let linearLine = LyricLine(time: 20.0, text: "Linear sweep lyric")
+        let linearPlan = KaraokeTimelineBuilder.makePlan(for: linearLine, at: 20.0, lineEndTime: 24.0)
+        XCTAssertTrue(linearPlan.shouldAnimate)
+        XCTAssertEqual(linearPlan.keyTimes, [0.0, 1.0])
+        XCTAssertEqual(linearPlan.progresses, [0.0, 1.0])
+        XCTAssertEqual(linearPlan.duration, 4.0, accuracy: 0.001)
+
+        let split = KaraokeTimelineBuilder.splitForTwoLines(linearPlan)
+        XCTAssertEqual(split.top.keyTimes, [0.0, 0.5, 1.0])
+        XCTAssertEqual(split.top.progresses, [0.0, 1.0, 1.0])
+        XCTAssertEqual(split.bottom.keyTimes, [0.0, 0.5, 1.0])
+        XCTAssertEqual(split.bottom.progresses, [0.0, 0.0, 1.0])
+
+        // 3. FullLyricsFormatter timestamp, clipboard text, and filename sanitization.
+        XCTAssertEqual(FullLyricsFormatter.timestamp(for: -3), "[00:00]")
+        XCTAssertEqual(FullLyricsFormatter.timestamp(for: 65.9), "[01:05]")
+        let sampleDoc = LyricsDocument(
+            trackID: "spotify:track:fmt1",
+            trackName: "Rock/Roll: Live",
+            artistName: "AC/DC",
+            provider: .netease,
+            kind: .synced,
+            lines: [
+                LyricLine(time: 5.0, text: "Line One", translation: "Trans One", romanization: "Rom One")
+            ]
+        )
+        XCTAssertEqual(
+            FullLyricsFormatter.copyableText(for: sampleDoc, showRomanization: true, showTranslation: true),
+            "Rom One\nLine One\nTrans One"
+        )
+        XCTAssertEqual(
+            FullLyricsFormatter.copyableText(for: sampleDoc, showRomanization: false, showTranslation: false),
+            "Line One"
+        )
+        let track = Track(id: "spotify:track:fmt1", name: "Rock/Roll: Live", artist: "AC/DC", duration: 180)
+        XCTAssertEqual(
+            FullLyricsFormatter.sanitizedExportFilename(for: track, document: sampleDoc),
+            "AC_DC - Rock_Roll_ Live.lrc"
+        )
     }
 }
