@@ -65,7 +65,7 @@ struct SettingsView: View {
         .frame(
             minWidth: SettingsWindowController.windowWidth,
             maxWidth: .infinity,
-            minHeight: 360,
+            minHeight: 300,
             maxHeight: .infinity
         )
         .task {
@@ -95,36 +95,49 @@ struct SettingsView: View {
 
     private var previewStageCanvas: some View {
         let stageShape = RoundedRectangle(cornerRadius: 13, style: .continuous)
+        let isLightGlass = Self.isLightGlassSurface(for: model.settings)
+        let pillMaxWidth = SettingsPreviewLyrics.previewPillMaxWidth(for: model.settings.maxOverlayWidth)
+        let stageAnimation = reduceMotion ? LyriftMotion.micro : LyriftMotion.snappy
 
         return ZStack {
             previewWallpaperBackdrop(previewWallpaper)
 
             SettingsPreviewLyrics(model: model)
-            .padding(.horizontal, model.settings.backdropStyle == .frostedPill ? 20 : 14)
-            .padding(.vertical, model.settings.backdropStyle == .frostedPill ? 10 : 6)
-            .background {
-                if model.settings.backdropStyle == .frostedPill {
-                    LyriftGlassPillSurface(
-                        opacity: model.settings.backdropOpacity,
-                        cornerRadius: 16,
-                        isInteractive: false,
-                        blendingMode: .withinWindow
-                    )
-                    .shadow(
-                        color: .black.opacity(previewWallpaper == .light ? 0.14 : 0.28),
-                        radius: 14,
-                        x: 0,
-                        y: 6
-                    )
+                .padding(.horizontal, model.settings.backdropStyle == .frostedPill ? 20 : 14)
+                .padding(.vertical, model.settings.backdropStyle == .frostedPill ? 10 : 6)
+                .frame(maxWidth: pillMaxWidth)
+                .background {
+                    if model.settings.backdropStyle == .frostedPill {
+                        LyriftGlassPillSurface(
+                            opacity: model.settings.backdropOpacity,
+                            cornerRadius: 16,
+                            isInteractive: false,
+                            blendingMode: .withinWindow,
+                            isLightAppearance: isLightGlass
+                        )
+                        .shadow(
+                            color: .black.opacity(
+                                isLightGlass
+                                    ? (previewWallpaper == .light ? 0.12 : 0.22)
+                                    : (previewWallpaper == .light ? 0.14 : 0.28)
+                            ),
+                            radius: 14,
+                            x: 0,
+                            y: 6
+                        )
+                    }
                 }
-            }
-            .padding(.horizontal, 18)
-            .padding(.top, 26)
-            .padding(.bottom, 10)
-            .animation(reduceMotion ? LyriftMotion.micro : LyriftMotion.snappy, value: model.settings.backdropStyle)
-            .animation(reduceMotion ? LyriftMotion.micro : LyriftMotion.snappy, value: model.settings.textEffect)
+                .padding(.horizontal, 14)
+                .padding(.top, 30)
+                .padding(.bottom, 12)
+                .animation(stageAnimation, value: model.settings.backdropStyle)
+                .animation(stageAnimation, value: model.settings.textEffect)
+                .animation(stageAnimation, value: model.settings.showRomanization)
+                .animation(stageAnimation, value: model.settings.enableKaraokeHighlight)
+                .animation(stageAnimation, value: model.settings.maxOverlayWidth)
+                .animation(stageAnimation, value: isLightGlass)
         }
-        .frame(height: 144)
+        .frame(height: 172)
         .overlay(alignment: .topTrailing) {
             LyriftSegmentedPill(
                 options: PreviewWallpaper.allCases,
@@ -147,12 +160,12 @@ struct SettingsView: View {
             )
         )
         .shadow(color: .black.opacity(0.08), radius: 6, x: 0, y: 2)
-        .animation(reduceMotion ? LyriftMotion.micro : LyriftMotion.snappy, value: previewWallpaper)
+        .animation(stageAnimation, value: previewWallpaper)
     }
 
     private var stylePresetsSection: some View {
         let activePreset = model.settings.matchingStylePreset
-        let columns = Array(repeating: GridItem(.flexible(), spacing: 8), count: 5)
+        let columns = Array(repeating: GridItem(.flexible(), spacing: 8), count: 3)
 
         return Section {
             LazyVGrid(columns: columns, spacing: 8) {
@@ -237,9 +250,11 @@ struct SettingsView: View {
             }
 
             VStack(alignment: .leading, spacing: 8) {
+                let roundedFontSize = Int(model.settings.fontSize.rounded())
+
                 settingsRow(icon: "textformat.size", color: .cyan, title: L10n.Settings.size) {
                     LyriftStepperPill(
-                        valueText: "\(Int(model.settings.fontSize)) pt",
+                        valueText: "\(roundedFontSize) pt",
                         tone: .adaptive,
                         minValueWidth: 44,
                         decrementHelp: L10n.Overlay.decreaseFontSizeHelp,
@@ -257,16 +272,18 @@ struct SettingsView: View {
                     Text("A")
                         .font(.system(size: 10, weight: .medium, design: .rounded))
                         .foregroundStyle(.tertiary)
+                        .accessibilityHidden(true)
                     Slider(
                         value: $model.settings.fontSize,
                         in: AppSettings.minFontSize...AppSettings.maxFontSize,
                         step: 1
                     )
                     .accessibilityLabel(L10n.Settings.size)
-                    .accessibilityValue("\(Int(model.settings.fontSize)) pt")
+                    .accessibilityValue("\(roundedFontSize) pt")
                     Text("A")
                         .font(.system(size: 14.5, weight: .semibold, design: .rounded))
                         .foregroundStyle(.secondary)
+                        .accessibilityHidden(true)
                 }
                 .padding(.leading, 32)
             }
@@ -319,6 +336,18 @@ struct SettingsView: View {
                     .toggleStyle(.switch)
             }
 
+            settingsRow(icon: "character.textbox", color: .cyan, title: L10n.Settings.showRomanization) {
+                Toggle(L10n.Settings.showRomanization, isOn: $model.settings.showRomanization)
+                    .labelsHidden()
+                    .toggleStyle(.switch)
+            }
+
+            settingsRow(icon: "wand.and.stars", color: .pink, title: L10n.Settings.karaokeHighlight) {
+                Toggle(L10n.Settings.karaokeHighlight, isOn: $model.settings.enableKaraokeHighlight)
+                    .labelsHidden()
+                    .toggleStyle(.switch)
+            }
+
             settingsRow(icon: "square.on.square.dashed", color: .blue, title: L10n.Settings.backdrop) {
                 LyriftSegmentedPill(
                     options: BackdropStyle.allCases,
@@ -330,6 +359,8 @@ struct SettingsView: View {
             }
 
             if model.settings.backdropStyle == .frostedPill {
+                let opacityPercent = Int((model.settings.backdropOpacity * 100).rounded())
+
                 settingsRow(icon: "circle.lefthalf.filled", color: .gray, title: L10n.Settings.opacity) {
                     HStack(spacing: 10) {
                         Slider(
@@ -338,13 +369,14 @@ struct SettingsView: View {
                         )
                         .frame(width: 155)
                         .accessibilityLabel(L10n.Settings.opacity)
-                        .accessibilityValue("\(Int((model.settings.backdropOpacity * 100).rounded()))%")
+                        .accessibilityValue("\(opacityPercent)%")
 
-                        Text("\(Int((model.settings.backdropOpacity * 100).rounded()))%")
+                        Text("\(opacityPercent)%")
                             .font(.system(size: 11.5, weight: .medium, design: .rounded))
                             .monospacedDigit()
                             .foregroundStyle(.secondary)
                             .frame(width: 42, alignment: .trailing)
+                            .accessibilityHidden(true)
                     }
                 }
             }
@@ -360,6 +392,8 @@ struct SettingsView: View {
             }
 
             settingsRow(icon: "arrow.left.and.right", color: .indigo, title: L10n.Settings.maxWidth) {
+                let roundedWidth = Int(model.settings.maxOverlayWidth.rounded())
+
                 HStack(spacing: 10) {
                     Slider(
                         value: $model.settings.maxOverlayWidth,
@@ -368,13 +402,14 @@ struct SettingsView: View {
                     )
                     .frame(width: 155)
                     .accessibilityLabel(L10n.Settings.maxWidth)
-                    .accessibilityValue("\(Int(model.settings.maxOverlayWidth)) pt")
+                    .accessibilityValue("\(roundedWidth) pt")
 
-                    Text("\(Int(model.settings.maxOverlayWidth)) pt")
+                    Text("\(roundedWidth) pt")
                         .font(.system(size: 11.5, weight: .medium, design: .rounded))
                         .monospacedDigit()
                         .foregroundStyle(.secondary)
                         .frame(width: 48, alignment: .trailing)
+                        .accessibilityHidden(true)
                 }
             }
         }
@@ -394,6 +429,44 @@ struct SettingsView: View {
                     Toggle(L10n.Settings.clickThrough, isOn: $model.settings.isClickThroughLocked)
                         .labelsHidden()
                         .toggleStyle(.switch)
+                }
+
+                settingsRow(
+                    icon: "eye.slash.fill",
+                    color: .indigo,
+                    title: L10n.Settings.fadeOnHover,
+                    subtitle: L10n.Settings.fadeOnHoverHint
+                ) {
+                    Toggle(L10n.Settings.fadeOnHover, isOn: $model.settings.fadeOnMouseHover)
+                        .labelsHidden()
+                        .toggleStyle(.switch)
+                }
+
+                if model.settings.fadeOnMouseHover {
+                    let hoverPercent = Int((model.settings.hoverFadeOpacity * 100).rounded())
+
+                    settingsRow(
+                        icon: "circle.lefthalf.filled",
+                        color: .gray,
+                        title: L10n.Settings.hoverOpacity
+                    ) {
+                        HStack(spacing: 10) {
+                            Slider(
+                                value: hoverFadeOpacityBinding,
+                                in: AppSettings.hoverFadeOpacityRange
+                            )
+                            .frame(width: 155)
+                            .accessibilityLabel(L10n.Settings.hoverOpacity)
+                            .accessibilityValue("\(hoverPercent)%")
+
+                            Text("\(hoverPercent)%")
+                                .font(.system(size: 11.5, weight: .medium, design: .rounded))
+                                .monospacedDigit()
+                                .foregroundStyle(.secondary)
+                                .frame(width: 42, alignment: .trailing)
+                                .accessibilityHidden(true)
+                        }
+                    }
                 }
 
                 settingsRow(
@@ -431,39 +504,48 @@ struct SettingsView: View {
             }
 
             Section {
-                shortcutRow(
-                    icon: "gearshape.fill",
-                    color: .gray,
-                    title: L10n.Settings.shortcutPreferences,
-                    groups: [["⌘", ","]]
-                )
-                shortcutRow(
-                    icon: "textformat.size",
-                    color: .cyan,
-                    title: L10n.Settings.shortcutFontSize,
-                    groups: [["⌘+"], ["⌘-"], ["⌘0"]]
-                )
-                shortcutRow(
-                    icon: "hand.draw.fill",
-                    color: .indigo,
-                    title: L10n.Settings.shortcutTemporaryDrag,
-                    groups: [[L10n.Settings.shortcutHoldOption]]
-                )
-                shortcutRow(
-                    icon: "xmark.circle.fill",
-                    color: .red,
-                    title: closeWindowShortcutTitle,
-                    groups: [["⌘", "W"]]
-                )
-            } header: {
-                Text(L10n.Settings.sectionShortcuts)
-            } footer: {
-                Text(L10n.Settings.shortcutsFocusedNote)
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
+                settingsRow(
+                    icon: "menubar.rectangle",
+                    color: .mint,
+                    title: L10n.Settings.showInMenuBar
+                ) {
+                    Toggle(L10n.Settings.showInMenuBar, isOn: $model.settings.showInMenuBar)
+                        .labelsHidden()
+                        .toggleStyle(.switch)
+                }
+
+                if model.settings.showInMenuBar {
+                    let menuBarWidth = Int(model.settings.menuBarLyricsMaxWidth.rounded())
+
+                    settingsRow(
+                        icon: "arrow.left.and.right",
+                        color: .blue,
+                        title: L10n.Settings.menuBarMaxWidth
+                    ) {
+                        HStack(spacing: 10) {
+                            Slider(
+                                value: $model.settings.menuBarLyricsMaxWidth,
+                                in: AppSettings.menuBarLyricsMaxWidthRange,
+                                step: 10
+                            )
+                            .frame(width: 155)
+                            .accessibilityLabel(L10n.Settings.menuBarMaxWidth)
+                            .accessibilityValue("\(menuBarWidth) pt")
+
+                            Text("\(menuBarWidth) pt")
+                                .font(.system(size: 11.5, weight: .medium, design: .rounded))
+                                .monospacedDigit()
+                                .foregroundStyle(.secondary)
+                                .frame(width: 48, alignment: .trailing)
+                                .accessibilityHidden(true)
+                        }
+                    }
+                }
             }
         }
         .formStyle(.grouped)
+        .animation(reduceMotion ? LyriftMotion.micro : LyriftMotion.snappy, value: model.settings.fadeOnMouseHover)
+        .animation(reduceMotion ? LyriftMotion.micro : LyriftMotion.snappy, value: model.settings.showInMenuBar)
     }
 
     // MARK: - Tab 3: General
@@ -514,6 +596,26 @@ struct SettingsView: View {
                         .toggleStyle(.switch)
                         .disabled(model.launchAtLoginStatus == .unavailable)
                 }
+
+                Button {
+                    model.openOnboardingWindow()
+                } label: {
+                    HStack(spacing: 10) {
+                        LyriftIconBadge(systemImage: "sparkles", color: .indigo)
+
+                        Text(L10n.Onboarding.openGuide)
+                            .foregroundStyle(.primary)
+
+                        Spacer(minLength: 10)
+
+                        Image(systemName: "arrow.up.right")
+                            .font(.system(size: 10, weight: .semibold))
+                            .foregroundStyle(.tertiary)
+                            .accessibilityHidden(true)
+                    }
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
             }
 
             Section {
@@ -529,6 +631,33 @@ struct SettingsView: View {
                     }
                     .labelsHidden()
                     .fixedSize()
+                }
+
+                settingsRow(
+                    icon: "clock.arrow.2.circlepath",
+                    color: .orange,
+                    title: L10n.Settings.globalOffset,
+                    subtitle: L10n.Settings.globalOffsetHint
+                ) {
+                    LyriftStepperPill(
+                        valueText: Self.formattedGlobalOffset(model.settings.globalLyricsOffset),
+                        tone: .adaptive,
+                        minValueWidth: 46,
+                        decrementHelp: L10n.Overlay.delayLyricsHelp,
+                        resetHelp: L10n.Overlay.resetOffsetHelp,
+                        incrementHelp: L10n.Overlay.advanceLyricsHelp,
+                        isDecrementDisabled: model.settings.globalLyricsOffset <= AppSettings.globalLyricsOffsetRange.lowerBound,
+                        isIncrementDisabled: model.settings.globalLyricsOffset >= AppSettings.globalLyricsOffsetRange.upperBound,
+                        onDecrement: {
+                            adjustGlobalOffset(by: -AppModel.offsetStep(for: NSEvent.modifierFlags))
+                        },
+                        onReset: {
+                            model.settings.globalLyricsOffset = AppSettings.defaultGlobalLyricsOffset
+                        },
+                        onIncrement: {
+                            adjustGlobalOffset(by: AppModel.offsetStep(for: NSEvent.modifierFlags))
+                        }
+                    )
                 }
 
                 settingsRow(
@@ -653,6 +782,104 @@ struct SettingsView: View {
                         .toggleStyle(.switch)
                 }
             }
+
+            Section {
+                settingsRow(
+                    icon: "command.square.fill",
+                    color: .indigo,
+                    title: L10n.Settings.globalHotkeys,
+                    subtitle: L10n.Settings.globalHotkeysHint
+                ) {
+                    Toggle(L10n.Settings.globalHotkeys, isOn: $model.settings.globalHotkeysEnabled)
+                        .labelsHidden()
+                        .toggleStyle(.switch)
+                }
+
+                let hotkeysDimmed = !model.settings.globalHotkeysEnabled
+
+                shortcutRow(
+                    icon: "eye.fill",
+                    color: .blue,
+                    title: L10n.Settings.hotkeyToggleOverlay,
+                    groups: [GlobalHotkeyAction.toggleOverlay.defaultShortcut.displaySymbols],
+                    isDimmed: hotkeysDimmed
+                )
+                shortcutRow(
+                    icon: "lock.fill",
+                    color: .purple,
+                    title: L10n.Settings.hotkeyToggleLock,
+                    groups: [GlobalHotkeyAction.toggleClickThrough.defaultShortcut.displaySymbols],
+                    isDimmed: hotkeysDimmed
+                )
+                shortcutRow(
+                    icon: "clock.arrow.2.circlepath",
+                    color: .orange,
+                    title: L10n.Settings.hotkeyOffsetAdjust,
+                    groups: [
+                        GlobalHotkeyAction.decreaseOffset.defaultShortcut.displaySymbols,
+                        GlobalHotkeyAction.increaseOffset.defaultShortcut.displaySymbols
+                    ],
+                    isDimmed: hotkeysDimmed
+                )
+                shortcutRow(
+                    icon: "arrow.counterclockwise",
+                    color: .teal,
+                    title: L10n.Settings.hotkeyOffsetReset,
+                    groups: [GlobalHotkeyAction.resetOffset.defaultShortcut.displaySymbols],
+                    isDimmed: hotkeysDimmed
+                )
+                shortcutRow(
+                    icon: "text.alignleft",
+                    color: .pink,
+                    title: L10n.Settings.hotkeyFullLyrics,
+                    groups: [GlobalHotkeyAction.openFullLyrics.defaultShortcut.displaySymbols],
+                    isDimmed: hotkeysDimmed
+                )
+
+                shortcutRow(
+                    icon: "gearshape.fill",
+                    color: .gray,
+                    title: L10n.Settings.shortcutPreferences,
+                    groups: [["⌘", ","]]
+                )
+                shortcutRow(
+                    icon: "rectangle.3.group.fill",
+                    color: .blue,
+                    title: L10n.Settings.shortcutSettingsTabs,
+                    groups: [["⌘", "1"], ["⌘", "3"]],
+                    groupSeparator: "–"
+                )
+                shortcutRow(
+                    icon: "textformat.size",
+                    color: .cyan,
+                    title: L10n.Settings.shortcutFontSize,
+                    groups: [["⌘+"], ["⌘-"], ["⌘0"]]
+                )
+                shortcutRow(
+                    icon: "hand.draw.fill",
+                    color: .indigo,
+                    title: L10n.Settings.shortcutTemporaryDrag,
+                    groups: [[L10n.Settings.shortcutHoldOption]]
+                )
+                shortcutRow(
+                    icon: "xmark.circle.fill",
+                    color: .red,
+                    title: closeWindowShortcutTitle,
+                    groups: [["⌘", "W"]]
+                )
+                shortcutRow(
+                    icon: "power",
+                    color: .red,
+                    title: L10n.Settings.shortcutQuitApp,
+                    groups: [["⌘", "Q"]]
+                )
+            } header: {
+                Text(L10n.Settings.sectionShortcuts)
+            } footer: {
+                Text(L10n.Settings.shortcutsFocusedNote)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
         }
         .formStyle(.grouped)
         .onAppear {
@@ -667,6 +894,36 @@ struct SettingsView: View {
             get: { model.settings.backdropOpacity },
             set: { model.settings.backdropOpacity = ($0 * 100).rounded() / 100 }
         )
+    }
+
+    private var hoverFadeOpacityBinding: Binding<Double> {
+        Binding(
+            get: { model.settings.hoverFadeOpacity },
+            set: { model.settings.hoverFadeOpacity = ($0 * 100).rounded() / 100 }
+        )
+    }
+
+    private func adjustGlobalOffset(by delta: Double) {
+        let updated = ((model.settings.globalLyricsOffset + delta) * 100).rounded() / 100
+        model.settings.globalLyricsOffset = min(
+            AppSettings.globalLyricsOffsetRange.upperBound,
+            max(AppSettings.globalLyricsOffsetRange.lowerBound, updated)
+        )
+    }
+
+    static func formattedGlobalOffset(_ offset: Double) -> String {
+        if abs(offset) < 0.005 { return "0.0s" }
+        let tenths = (offset * 10).rounded() / 10
+        if abs(offset - tenths) < 0.005 {
+            return String(format: "%+.1fs", tenths)
+        }
+        return String(format: "%+.2fs", offset)
+    }
+
+    /// Uses the exact same Rec. 709 luminance rule as the live floating overlay so light-glass
+    /// presets render authentically on the Settings preview stage.
+    static func isLightGlassSurface(for settings: AppSettings) -> Bool {
+        settings.backdropStyle == .frostedPill && settings.primaryColor.relativeLuminance < 0.42
     }
 
     private var appIconView: some View {
@@ -684,6 +941,24 @@ struct SettingsView: View {
     }
 
     // MARK: - Preview Line Semantics (Tested Compatibility Surface)
+
+    static func resolvedPreviewRomanizationLine(
+        settings: AppSettings,
+        currentFrame: SyncedLyricsFrame
+    ) -> String? {
+        guard settings.showRomanization else { return nil }
+        let hasLiveLyric = currentFrame.currentLine.map {
+            !$0.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        } ?? false
+
+        if hasLiveLyric {
+            let trimmed = currentFrame.currentLine?.romanization?
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            return (trimmed?.isEmpty == false) ? trimmed : nil
+        }
+
+        return L10n.Settings.previewSampleRomanization
+    }
 
     /// Mirrors `FloatingLyricsView` secondary-line semantics so `.singleLine` + `showTranslation`
     /// without an actual translation never falsely displays `nextLine`.
@@ -810,6 +1085,7 @@ struct SettingsView: View {
                     Text(subtitle)
                         .font(.caption)
                         .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
             }
 
@@ -817,21 +1093,25 @@ struct SettingsView: View {
 
             trailing()
         }
-        .accessibilityElement(children: .contain)
-        .accessibilityLabel(title)
     }
 
     private func shortcutRow(
         icon: String,
         color: Color,
         title: String,
-        groups: [[String]]
+        groups: [[String]],
+        groupSeparator: String = "/",
+        isDimmed: Bool = false
     ) -> some View {
-        settingsRow(icon: icon, color: color, title: title) {
+        let accessibleShortcut = groups
+            .map { $0.joined(separator: " ") }
+            .joined(separator: " \(groupSeparator) ")
+
+        return settingsRow(icon: icon, color: color, title: title) {
             HStack(spacing: 5) {
                 ForEach(Array(groups.enumerated()), id: \.offset) { groupIndex, keys in
                     if groupIndex > 0 {
-                        Text("/")
+                        Text(groupSeparator)
                             .font(.system(size: 10, weight: .medium))
                             .foregroundStyle(.tertiary)
                     }
@@ -843,5 +1123,9 @@ struct SettingsView: View {
                 }
             }
         }
+        .opacity(isDimmed ? 0.48 : 1.0)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(title)
+        .accessibilityValue(accessibleShortcut)
     }
 }
