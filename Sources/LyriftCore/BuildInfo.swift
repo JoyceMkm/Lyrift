@@ -4,7 +4,7 @@ import Foundation
 public enum LyriftBuildInfo {
     /// Version reported when not running from an app bundle (`swift run`, unit tests).
     /// `BuildInfoTests` keeps it equal to `Resources/Info.plist`, so a release bump cannot forget it.
-    public static let fallbackVersion = "0.4.0"
+    public static let fallbackVersion = "0.5.0"
 
     /// `CFBundleShortVersionString` of `bundle`, or `fallbackVersion` when it is missing or empty.
     public static func version(in bundle: Bundle = .main) -> String {

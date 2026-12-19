@@ -203,7 +203,7 @@ swift test --sanitize=thread
   CODESIGN_IDENTITY="Developer ID Application: Your Name (TEAMID)" \
   NOTARYTOOL_KEYCHAIN_PROFILE="lyrift-notary" \
   LYRIFT_ED25519_PRIVATE_KEY_FILE="$HOME/.secrets/lyrift-ed25519.key" \
-    ./scripts/build-release.sh 0.4.0 arm64
+    ./scripts/build-release.sh 0.5.0 arm64
   ```
 
 ### GitHub Actions CI 与自动发布工作流
@@ -213,7 +213,7 @@ swift test --sanitize=thread
   2. `swift test -Xswiftc -warnings-as-errors`
   3. `swift test --sanitize=thread`（Thread Sanitizer 并发安全检测）
   4. `./scripts/build-app.sh release`（验证应用打包、签名与 Apple Events entitlement）
-- **自动发布（`.github/workflows/release.yml`）**：推送 `v*` 标签（如 `v0.4.0`）时触发，运行 `swift test -Xswiftc -warnings-as-errors`，通过 `gh release view` 防止重复覆盖已有 Release，成对校验签名密钥（`CODESIGN_IDENTITY` 与 `MACOS_CERTIFICATE_P12_BASE64` + `MACOS_CERTIFICATE_PASSWORD`），将证书导入临时钥匙串，调用 `./scripts/build-release.sh "$VERSION" arm64`（可选公证 `APPLE_ID` / `APPLE_TEAM_ID` / `APPLE_APP_SPECIFIC_PASSWORD` 与 Ed25519 签名 `LYRIFT_ED25519_PRIVATE_KEY`），完成后自动清理临时钥匙串并发布 `.dmg`、`.dmg.sha256` 及可选 `.dmg.sig` 至 GitHub Releases。
+- **自动发布（`.github/workflows/release.yml`）**：推送 `v*` 标签（如 `v0.5.0`）时触发，运行 `swift test -Xswiftc -warnings-as-errors`，通过 `gh release view` 防止重复覆盖已有 Release，成对校验签名密钥（`CODESIGN_IDENTITY` 与 `MACOS_CERTIFICATE_P12_BASE64` + `MACOS_CERTIFICATE_PASSWORD`），将证书导入临时钥匙串，调用 `./scripts/build-release.sh "$VERSION" arm64`（可选公证 `APPLE_ID` / `APPLE_TEAM_ID` / `APPLE_APP_SPECIFIC_PASSWORD` 与 Ed25519 签名 `LYRIFT_ED25519_PRIVATE_KEY`），完成后自动清理临时钥匙串并发布 `.dmg`、`.dmg.sha256` 及可选 `.dmg.sig` 至 GitHub Releases。
 
 ---
 

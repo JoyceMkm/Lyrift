@@ -203,7 +203,7 @@ swift test --sanitize=thread
   CODESIGN_IDENTITY="Developer ID Application: Your Name (TEAMID)" \
   NOTARYTOOL_KEYCHAIN_PROFILE="lyrift-notary" \
   LYRIFT_ED25519_PRIVATE_KEY_FILE="$HOME/.secrets/lyrift-ed25519.key" \
-    ./scripts/build-release.sh 0.4.0 arm64
+    ./scripts/build-release.sh 0.5.0 arm64
   ```
 
 ### GitHub Actions CI & Release Workflows
@@ -213,7 +213,7 @@ swift test --sanitize=thread
   2. `swift test -Xswiftc -warnings-as-errors`
   3. `swift test --sanitize=thread` (Thread Sanitizer)
   4. `./scripts/build-app.sh release` (verifies bundle packaging, `codesign`, and Apple Events entitlement)
-- **Release (`.github/workflows/release.yml`)**: Triggered on pushing a `v*` tag (e.g. `v0.4.0`). Runs `swift test -Xswiftc -warnings-as-errors`, skips if the release already exists (`gh release view`), validates paired signing secrets (`CODESIGN_IDENTITY` with `MACOS_CERTIFICATE_P12_BASE64` + `MACOS_CERTIFICATE_PASSWORD`), imports the certificate into a temporary keychain, runs `./scripts/build-release.sh "$VERSION" arm64` with optional notarization (`APPLE_ID`, `APPLE_TEAM_ID`, `APPLE_APP_SPECIFIC_PASSWORD`) and Ed25519 signing (`LYRIFT_ED25519_PRIVATE_KEY`), removes the temporary keychain, and publishes `.dmg`, `.dmg.sha256`, and optional `.dmg.sig` to GitHub Releases.
+- **Release (`.github/workflows/release.yml`)**: Triggered on pushing a `v*` tag (e.g. `v0.5.0`). Runs `swift test -Xswiftc -warnings-as-errors`, skips if the release already exists (`gh release view`), validates paired signing secrets (`CODESIGN_IDENTITY` with `MACOS_CERTIFICATE_P12_BASE64` + `MACOS_CERTIFICATE_PASSWORD`), imports the certificate into a temporary keychain, runs `./scripts/build-release.sh "$VERSION" arm64` with optional notarization (`APPLE_ID`, `APPLE_TEAM_ID`, `APPLE_APP_SPECIFIC_PASSWORD`) and Ed25519 signing (`LYRIFT_ED25519_PRIVATE_KEY`), removes the temporary keychain, and publishes `.dmg`, `.dmg.sha256`, and optional `.dmg.sig` to GitHub Releases.
 
 ---
 
