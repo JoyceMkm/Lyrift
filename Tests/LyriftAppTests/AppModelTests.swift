@@ -1,4 +1,5 @@
 import AppKit
+import Carbon.HIToolbox
 import Foundation
 import os
 import XCTest
@@ -14,9 +15,15 @@ private final class MockSpotifyBridge: SpotifyBridgeProtocol, Sendable {
         var playPauseError: Error?
         var nextTrackError: Error?
         var previousTrackError: Error?
+        var seekError: Error?
+        var recordedSeekPositions: [TimeInterval] = []
     }
 
     private let lock = OSAllocatedUnfairLock(initialState: State())
+
+    var recordedSeekPositions: [TimeInterval] {
+        lock.withLock { $0.recordedSeekPositions }
+    }
 
     func setRunning(_ running: Bool) {
         lock.withLock { $0.running = running }
@@ -32,12 +39,14 @@ private final class MockSpotifyBridge: SpotifyBridgeProtocol, Sendable {
     func setControlErrors(
         playPause: Error? = nil,
         nextTrack: Error? = nil,
-        previousTrack: Error? = nil
+        previousTrack: Error? = nil,
+        seek: Error? = nil
     ) {
         lock.withLock {
             $0.playPauseError = playPause
             $0.nextTrackError = nextTrack
             $0.previousTrackError = previousTrack
+            $0.seekError = seek
         }
     }
 
@@ -59,6 +68,46 @@ private final class MockSpotifyBridge: SpotifyBridgeProtocol, Sendable {
 
     func previousTrack() async throws {
         if let err = lock.withLock({ $0.previousTrackError }) { throw err }
+    }
+
+    func seek(to position: TimeInterval) async throws {
+        let err = lock.withLock { state -> Error? in
+            state.recordedSeekPositions.append(position)
+            return state.seekError
+        }
+        if let err { throw err }
+    }
+}
+
+@MainActor
+private final class MockGlobalHotkeyService: GlobalHotkeyControlling {
+    private(set) var isEnabled: Bool = false
+    private(set) var registeredBindings: [GlobalHotkeyAction: HotkeyShortcut] = [:]
+    private(set) var setEnabledCallCount: Int = 0
+    private(set) var unregisterAllCallCount: Int = 0
+    private var handler: (@MainActor (GlobalHotkeyAction) -> Void)?
+
+    func setEnabled(
+        _ enabled: Bool,
+        bindings: [GlobalHotkeyAction: HotkeyShortcut],
+        handler: @escaping @MainActor (GlobalHotkeyAction) -> Void
+    ) {
+        setEnabledCallCount += 1
+        isEnabled = enabled
+        registeredBindings = enabled ? bindings : [:]
+        self.handler = enabled ? handler : nil
+    }
+
+    func unregisterAll() {
+        unregisterAllCallCount += 1
+        isEnabled = false
+        registeredBindings = [:]
+        handler = nil
+    }
+
+    func trigger(_ action: GlobalHotkeyAction) {
+        guard isEnabled else { return }
+        handler?(action)
     }
 }
 
@@ -267,7 +316,15 @@ private final class AppMockURLProtocol: URLProtocol, @unchecked Sendable {
         do {
             let (response, data) = try handler(request)
             client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
-            client?.urlProtocol(self, didLoad: data)
+            if !data.isEmpty {
+                let chunkSize = max(1, min(1024, data.count))
+                var offset = data.startIndex
+                while offset < data.endIndex {
+                    let next = data.index(offset, offsetBy: chunkSize, limitedBy: data.endIndex) ?? data.endIndex
+                    client?.urlProtocol(self, didLoad: data[offset..<next])
+                    offset = next
+                }
+            }
             client?.urlProtocolDidFinishLoading(self)
         } catch {
             client?.urlProtocol(self, didFailWithError: error)
@@ -351,6 +408,18 @@ final class AppModelTests: XCTestCase {
             try? await Task.sleep(nanoseconds: 15_000_000)
         }
         return condition()
+    }
+
+    private func waitUntilAsync(
+        timeoutSeconds: Double = 3.0,
+        _ condition: () async -> Bool
+    ) async -> Bool {
+        let deadline = Date().addingTimeInterval(timeoutSeconds)
+        while Date() < deadline {
+            if await condition() { return true }
+            try? await Task.sleep(nanoseconds: 15_000_000)
+        }
+        return await condition()
     }
 
     // MARK: - 1. Track Switch, Lyrics Load & Event-Driven Timer
@@ -1905,5 +1974,1011 @@ final class AppModelTests: XCTestCase {
         XCTAssertEqual(AppModel.offsetStep(for: []), 0.1, accuracy: 0.0001)
         XCTAssertEqual(AppModel.offsetStep(for: [.shift]), 0.5, accuracy: 0.0001)
         XCTAssertEqual(AppModel.offsetStep(for: [.option]), 0.1, accuracy: 0.0001)
+    }
+
+    // MARK: - 12. Wave 1/2 Panel & Interaction Gate Foundations
+
+    func testOptionInteractionGateMaintainsOptionShiftWhileActiveAndRejectsForbiddenChords() {
+        var gate = OptionInteractionGate(holdThreshold: 0.30, proximityPadding: 24)
+        let panelFrame = NSRect(x: 400, y: 100, width: 600, height: 150)
+        let pillFrame = NSRect(x: 500, y: 108, width: 400, height: 80)
+        let t0 = Date(timeIntervalSince1970: 1_700_000_000)
+
+        // Pure modifier helper assertions.
+        XCTAssertTrue(OptionInteractionGate.allowsModifiers(.option, whileActive: false))
+        XCTAssertFalse(OptionInteractionGate.allowsModifiers([.option, .shift], whileActive: false))
+        XCTAssertTrue(OptionInteractionGate.allowsModifiers([.option, .shift], whileActive: true))
+        XCTAssertFalse(OptionInteractionGate.allowsModifiers([.option, .command], whileActive: true))
+        XCTAssertFalse(OptionInteractionGate.allowsModifiers([.option, .control], whileActive: true))
+        XCTAssertFalse(OptionInteractionGate.allowsModifiers([.option, .shift, .command], whileActive: true))
+        XCTAssertFalse(OptionInteractionGate.allowsModifiers([.option, .shift, .control], whileActive: true))
+
+        // 1. Initial activation with ⌥+⇧ MUST be rejected even when hovering directly over the pill.
+        XCTAssertFalse(gate.evaluate(
+            flags: [.option, .shift],
+            mouseLocation: NSPoint(x: 600, y: 140),
+            pillScreenFrame: pillFrame,
+            panelScreenFrame: panelFrame,
+            baseOverlayVisible: true,
+            isClickThroughLocked: true,
+            now: t0
+        ))
+        XCTAssertFalse(gate.isActive)
+
+        // 2. Pure ⌥ over pill activates immediately.
+        XCTAssertTrue(gate.evaluate(
+            flags: .option,
+            mouseLocation: NSPoint(x: 600, y: 140),
+            pillScreenFrame: pillFrame,
+            panelScreenFrame: panelFrame,
+            baseOverlayVisible: true,
+            isClickThroughLocked: true,
+            now: t0.addingTimeInterval(0.05)
+        ))
+        XCTAssertTrue(gate.isActive)
+
+        // 3. Pressing ⇧ while already active (⌥+⇧ for coarse ±0.5s steps) MUST maintain active state.
+        XCTAssertTrue(gate.evaluate(
+            flags: [.option, .shift],
+            mouseLocation: NSPoint(x: 600, y: 210), // inside control bar area of panel
+            pillScreenFrame: pillFrame,
+            panelScreenFrame: panelFrame,
+            baseOverlayVisible: true,
+            isClickThroughLocked: true,
+            now: t0.addingTimeInterval(0.10)
+        ))
+        XCTAssertTrue(gate.isActive)
+
+        // 4. Adding ⌘ while active immediately deactivates and resets.
+        XCTAssertFalse(gate.evaluate(
+            flags: [.option, .shift, .command],
+            mouseLocation: NSPoint(x: 600, y: 210),
+            pillScreenFrame: pillFrame,
+            panelScreenFrame: panelFrame,
+            baseOverlayVisible: true,
+            isClickThroughLocked: true,
+            now: t0.addingTimeInterval(0.15)
+        ))
+        XCTAssertFalse(gate.isActive)
+        XCTAssertNil(gate.optionHeldSince)
+
+        // 5. Re-activate with pure ⌥, then verify .control also resets immediately.
+        XCTAssertTrue(gate.evaluate(
+            flags: .option,
+            mouseLocation: NSPoint(x: 600, y: 140),
+            pillScreenFrame: pillFrame,
+            panelScreenFrame: panelFrame,
+            baseOverlayVisible: true,
+            isClickThroughLocked: true,
+            now: t0.addingTimeInterval(0.20)
+        ))
+        XCTAssertFalse(gate.evaluate(
+            flags: [.option, .control],
+            mouseLocation: NSPoint(x: 600, y: 140),
+            pillScreenFrame: pillFrame,
+            panelScreenFrame: panelFrame,
+            baseOverlayVisible: true,
+            isClickThroughLocked: true,
+            now: t0.addingTimeInterval(0.25)
+        ))
+        XCTAssertFalse(gate.isActive)
+        XCTAssertNil(gate.optionHeldSince)
+    }
+
+    func testDisplayAnchorStorePersistenceLegacyV2MigrationAndExternalDisplayUnplugReplug() {
+        let defaults = makeIsolatedDefaults()
+        let builtIn = DisplayDescriptor(
+            id: "1552-41000-0-1",
+            frame: NSRect(x: 0, y: 0, width: 1512, height: 982),
+            visibleFrame: NSRect(x: 0, y: 40, width: 1512, height: 904)
+        )
+        let external = DisplayDescriptor(
+            id: "4268-50123-98765-0",
+            frame: NSRect(x: 1512, y: 0, width: 2560, height: 1440),
+            visibleFrame: NSRect(x: 1512, y: 50, width: 2560, height: 1365)
+        )
+
+        // 1. ScreenRelativeAnchor clamping & round-trip.
+        let clampedInvalid = ScreenRelativeAnchor(relativeCenterX: .nan, relativeBottomY: 5.0)
+        XCTAssertEqual(clampedInvalid.relativeCenterX, 0.5, accuracy: 0.0001)
+        XCTAssertEqual(clampedInvalid.relativeBottomY, 1.0, accuracy: 0.0001)
+
+        let derived = ScreenRelativeAnchor.fromAbsolute(
+            centerX: external.visibleFrame.minX + external.visibleFrame.width * 0.72,
+            bottomY: external.visibleFrame.minY + external.visibleFrame.height * 0.20,
+            in: external.visibleFrame
+        )
+        let absolute = derived.absoluteAnchor(in: external.visibleFrame)
+        XCTAssertEqual(absolute.centerX, external.visibleFrame.minX + external.visibleFrame.width * 0.72, accuracy: 0.01)
+        XCTAssertEqual(absolute.bottomY, external.visibleFrame.minY + external.visibleFrame.height * 0.20, accuracy: 0.01)
+
+        // 2. Legacy v2 (centerX.v2 / bottomY.v2) migration picks the matching display and stores normalized anchor.
+        var migratedStore = DisplayAnchorStore()
+        let legacyCenterX = external.visibleFrame.minX + 1280
+        let legacyBottomY = external.visibleFrame.minY + 180
+        let migrated = migratedStore.migrateLegacyV2(
+            centerX: legacyCenterX,
+            bottomY: legacyBottomY,
+            displays: [builtIn, external],
+            mainDisplayID: builtIn.id,
+            panelWidth: 780,
+            panelHeight: 160
+        )
+        XCTAssertEqual(migrated?.display.id, external.id)
+        XCTAssertEqual(migrated?.anchor.relativeCenterX ?? 0, 0.5, accuracy: 0.01)
+        migratedStore.save(to: defaults)
+
+        let reloaded = DisplayAnchorStore.load(from: defaults)
+        XCTAssertEqual(reloaded, migratedStore)
+
+        // 3. External display unplug -> falls back cleanly to builtIn without wiping external's saved anchor.
+        var store = reloaded
+        let builtInAnchor = ScreenRelativeAnchor(relativeCenterX: 0.48, relativeBottomY: 0.05)
+        let externalAnchor = ScreenRelativeAnchor(relativeCenterX: 0.75, relativeBottomY: 0.22)
+        let singleTopology = DisplayAnchorStore.topologyKey(for: [builtIn])
+        let dualTopology = DisplayAnchorStore.topologyKey(for: [builtIn, external])
+
+        store.recordPlacement(displayID: builtIn.id, anchor: builtInAnchor, topology: singleTopology)
+        store.recordPlacement(displayID: external.id, anchor: externalAnchor, topology: dualTopology)
+        store.save(to: defaults)
+
+        let persisted = DisplayAnchorStore.load(from: defaults)
+        // Unplugged (only builtIn present):
+        let unpluggedTarget = persisted.resolveTarget(
+            for: [builtIn],
+            mainDisplayID: builtIn.id,
+            currentDisplayID: external.id
+        )
+        XCTAssertEqual(unpluggedTarget?.display.id, builtIn.id)
+        XCTAssertEqual(unpluggedTarget?.anchor, builtInAnchor)
+        XCTAssertEqual(persisted.anchorsByDisplay[external.id], externalAnchor)
+
+        // Replugged ([builtIn, external] present again):
+        let repluggedTarget = persisted.resolveTarget(
+            for: [builtIn, external],
+            mainDisplayID: builtIn.id,
+            currentDisplayID: builtIn.id
+        )
+        XCTAssertEqual(repluggedTarget?.display.id, external.id)
+        XCTAssertEqual(repluggedTarget?.anchor, externalAnchor)
+
+        // Clear removes persisted keys cleanly.
+        DisplayAnchorStore.clear(from: defaults)
+        XCTAssertTrue(DisplayAnchorStore.load(from: defaults).isEmpty)
+    }
+
+    // MARK: - 13. Global Hotkeys & Transient HUD Toast
+
+    func testGlobalHotkeyShortcutsDisplaySymbolsCodableAndAppModelExecutionWithHUDToast() async throws {
+        // 1. HotkeyShortcut display symbols & Codable round-trip.
+        XCTAssertEqual(GlobalHotkeyAction.allCases.count, 6)
+        XCTAssertEqual(Set(GlobalHotkeyAction.allCases.map(\.hotKeyIdentifier)).count, 6)
+        for action in GlobalHotkeyAction.allCases {
+            XCTAssertEqual(GlobalHotkeyAction.from(hotKeyIdentifier: action.hotKeyIdentifier), action)
+            XCTAssertTrue(action.defaultShortcut.hasModifier)
+        }
+
+        XCTAssertEqual(GlobalHotkeyAction.toggleOverlay.defaultShortcut.displaySymbols, ["⌃", "⌥", "L"])
+        XCTAssertEqual(GlobalHotkeyAction.toggleOverlay.defaultShortcut.displayString, "⌃⌥L")
+        XCTAssertEqual(GlobalHotkeyAction.toggleClickThrough.defaultShortcut.displayString, "⌃⌥K")
+        XCTAssertEqual(GlobalHotkeyAction.decreaseOffset.defaultShortcut.displayString, "⌃⌥[")
+        XCTAssertEqual(GlobalHotkeyAction.increaseOffset.defaultShortcut.displayString, "⌃⌥]")
+        XCTAssertEqual(GlobalHotkeyAction.resetOffset.defaultShortcut.displayString, "⌃⌥0")
+        XCTAssertEqual(GlobalHotkeyAction.openFullLyrics.defaultShortcut.displaySymbols, ["⌃", "⌥", "⇧", "L"])
+        XCTAssertEqual(GlobalHotkeyAction.openFullLyrics.defaultShortcut.displayString, "⌃⌥⇧L")
+
+        let customShortcut = HotkeyShortcut(keyCode: UInt16(kVK_ANSI_G), modifierFlags: [.command, .shift, .option, .control])
+        XCTAssertEqual(customShortcut.displaySymbols, ["⌃", "⌥", "⇧", "⌘", "G"])
+        XCTAssertEqual(customShortcut.modifierFlags, [.control, .option, .shift, .command])
+        let encoded = try JSONEncoder().encode(customShortcut)
+        let decoded = try JSONDecoder().decode(HotkeyShortcut.self, from: encoded)
+        XCTAssertEqual(decoded, customShortcut)
+
+        // Invalid modifier bits are masked out on init & decode.
+        let maskedJSON = #"{"keyCode": 37, "carbonModifiers": 4294967295}"#.data(using: .utf8)!
+        let decodedMasked = try JSONDecoder().decode(HotkeyShortcut.self, from: maskedJSON)
+        XCTAssertEqual(decodedMasked.carbonModifiers, HotkeyShortcut.validCarbonModifierMask)
+
+        // 2. AppModel + MockGlobalHotkeyService lifecycle & all 6 actions with HUD toast.
+        let bridge = MockSpotifyBridge()
+        let track = Track(id: "spotify:track:hk1", name: "Hotkey Song", artist: "Artist", duration: 200)
+        let doc = LyricsDocument(
+            trackID: track.id,
+            trackName: track.name,
+            artistName: track.artist,
+            provider: .lrclib,
+            kind: .synced,
+            lines: [LyricLine(time: 5.0, text: "Synced line")]
+        )
+        bridge.setSnapshot(PlaybackSnapshot(status: .playing, track: track, position: 6.0, isSpotifyRunning: true))
+
+        let mockHotkeys = MockGlobalHotkeyService()
+        let model = AppModel(
+            monitor: SpotifyPlaybackMonitor(bridge: bridge),
+            lyricsService: LyricsService(providers: [StubLyricsProvider(id: .lrclib) { _ in doc }], cache: makeLyricsCache()),
+            networkMonitor: MockNetworkMonitor(),
+            hotkeyService: mockHotkeys,
+            userDefaults: makeIsolatedDefaults(),
+            initialUpdateCheckDelayNanoseconds: 3_600_000_000_000
+        )
+        model.settings.autoCheckUpdates = false
+
+        var fullLyricsOpenedCount = 0
+        model.onOpenFullLyrics = { fullLyricsOpenedCount += 1 }
+
+        XCTAssertFalse(mockHotkeys.isEnabled)
+        model.start()
+        defer { model.stop() }
+
+        XCTAssertTrue(mockHotkeys.isEnabled)
+        XCTAssertEqual(mockHotkeys.registeredBindings, GlobalHotkeyAction.defaultBindings)
+
+        let loaded = await waitUntil { model.lyricsState.document?.trackID == track.id }
+        XCTAssertTrue(loaded)
+
+        // Action 1: toggleOverlay
+        XCTAssertTrue(model.settings.isOverlayVisible)
+        mockHotkeys.trigger(.toggleOverlay)
+        XCTAssertFalse(model.settings.isOverlayVisible)
+        XCTAssertEqual(model.hudToast?.symbolName, "eye.slash.fill")
+        XCTAssertFalse(model.hudToast?.text.isEmpty ?? true)
+
+        mockHotkeys.trigger(.toggleOverlay)
+        XCTAssertTrue(model.settings.isOverlayVisible)
+        XCTAssertEqual(model.hudToast?.symbolName, "eye.fill")
+
+        // Action 2: toggleClickThrough
+        XCTAssertTrue(model.settings.isClickThroughLocked)
+        mockHotkeys.trigger(.toggleClickThrough)
+        XCTAssertFalse(model.settings.isClickThroughLocked)
+        XCTAssertEqual(model.hudToast?.symbolName, "lock.open.fill")
+        XCTAssertEqual(model.hudToast?.text, L10n.MenuBar.tileUnlocked)
+
+        mockHotkeys.trigger(.toggleClickThrough)
+        XCTAssertTrue(model.settings.isClickThroughLocked)
+        XCTAssertEqual(model.hudToast?.symbolName, "lock.fill")
+        XCTAssertEqual(model.hudToast?.text, L10n.MenuBar.tileLocked)
+
+        // Action 3: increaseOffset
+        mockHotkeys.trigger(.increaseOffset)
+        XCTAssertEqual(model.userOffset, 0.1, accuracy: 0.001)
+        XCTAssertTrue(model.hudToast?.text.contains("+0.1s") == true)
+
+        // Action 4: decreaseOffset
+        mockHotkeys.trigger(.decreaseOffset)
+        mockHotkeys.trigger(.decreaseOffset)
+        XCTAssertEqual(model.userOffset, -0.1, accuracy: 0.001)
+        XCTAssertTrue(model.hudToast?.text.contains("-0.1s") == true)
+
+        // Action 5: resetOffset
+        mockHotkeys.trigger(.resetOffset)
+        XCTAssertEqual(model.userOffset, 0.0, accuracy: 0.001)
+        XCTAssertTrue(model.hudToast?.text.contains("0.0s") == true)
+
+        // Action 6: openFullLyrics
+        mockHotkeys.trigger(.openFullLyrics)
+        XCTAssertEqual(fullLyricsOpenedCount, 1)
+        XCTAssertEqual(model.hudToast?.text, L10n.MenuBar.fullLyricsButton)
+
+        // Toggling settings.globalHotkeysEnabled unregisters and re-registers cleanly.
+        model.settings.globalHotkeysEnabled = false
+        XCTAssertFalse(mockHotkeys.isEnabled)
+        XCTAssertTrue(mockHotkeys.registeredBindings.isEmpty)
+
+        model.settings.globalHotkeysEnabled = true
+        XCTAssertTrue(mockHotkeys.isEnabled)
+        XCTAssertEqual(mockHotkeys.registeredBindings, GlobalHotkeyAction.defaultBindings)
+
+        // HUD toast replacement cancels prior timer and auto-dismisses cleanly.
+        model.showHUDToast(symbolName: "sparkles", text: "First", durationNanoseconds: 30_000_000)
+        model.showHUDToast(symbolName: "checkmark", text: "Second", durationNanoseconds: 60_000_000)
+        XCTAssertEqual(model.hudToast?.text, "Second")
+        let autoDismissed = await waitUntil { model.hudToast == nil }
+        XCTAssertTrue(autoDismissed)
+
+        model.showHUDToast(symbolName: "bell", text: "Manual", durationNanoseconds: 5_000_000_000)
+        XCTAssertNotNil(model.hudToast)
+        model.dismissHUDToast()
+        XCTAssertNil(model.hudToast)
+
+        // stop() unregisters hotkeys and dismisses active toast.
+        model.showHUDToast(text: "Before Stop", durationNanoseconds: 5_000_000_000)
+        model.stop()
+        XCTAssertFalse(mockHotkeys.isEnabled)
+        XCTAssertNil(model.hudToast)
+    }
+
+    // MARK: - 14. Menu Bar Inline Lyrics Controller & Menu Bar Only Timer Tracking
+
+    func testMenuBarLyricsControllerClampingNotchCapSanitizationContextMenuAndMenuBarOnlyMode() async {
+        // 1. Clamping & MacBook notch auxiliaryTopRightWidth cap.
+        XCTAssertEqual(MenuBarLyricsController.clampedMaxWidth(40), MenuBarLyricsController.minAllowedWidth)
+        XCTAssertEqual(MenuBarLyricsController.clampedMaxWidth(600), MenuBarLyricsController.maxAllowedWidth)
+        XCTAssertEqual(MenuBarLyricsController.clampedMaxWidth(.nan), MenuBarLyricsController.defaultMaxWidth)
+        XCTAssertEqual(MenuBarLyricsController.clampedMaxWidth(240), 240)
+
+        XCTAssertEqual(
+            MenuBarLyricsController.effectiveMaxWidth(configuredMaxWidth: 320, auxiliaryTopRightWidth: nil),
+            320
+        )
+        XCTAssertEqual(
+            MenuBarLyricsController.effectiveMaxWidth(configuredMaxWidth: 320, auxiliaryTopRightWidth: 400),
+            180 // floor(400 * 0.45)
+        )
+        XCTAssertEqual(
+            MenuBarLyricsController.effectiveMaxWidth(configuredMaxWidth: 320, auxiliaryTopRightWidth: 160),
+            MenuBarLyricsController.minAllowedWidth
+        )
+
+        // 2. Sanitization & attributed string formatting.
+        XCTAssertEqual(MenuBarLyricsController.sanitizeDisplayText("  Hello\n\t  world   "), "Hello world")
+        XCTAssertEqual(MenuBarLyricsController.sanitizeDisplayText(" \n\t "), "")
+
+        let attributed = MenuBarLyricsController.attributedLyricString(for: "Sample lyric")
+        XCTAssertEqual(attributed.string, "Sample lyric")
+        XCTAssertNil(attributed.attribute(.foregroundColor, at: 0, effectiveRange: nil))
+        let paragraph = attributed.attribute(.paragraphStyle, at: 0, effectiveRange: nil) as? NSParagraphStyle
+        XCTAssertEqual(paragraph?.lineBreakMode, .byTruncatingTail)
+
+        XCTAssertEqual(
+            MenuBarLyricsController.resolvedStatusItemLength(for: "   ", maxWidth: 220),
+            NSStatusItem.variableLength
+        )
+        XCTAssertEqual(
+            MenuBarLyricsController.resolvedStatusItemLength(for: "Hi", maxWidth: 220),
+            NSStatusItem.variableLength
+        )
+        let longLyric = String(repeating: "Long lyric segment ", count: 12)
+        XCTAssertEqual(
+            MenuBarLyricsController.resolvedStatusItemLength(
+                for: longLyric,
+                maxWidth: 300,
+                auxiliaryTopRightWidth: 400
+            ),
+            180
+        )
+
+        // 3. Context menu construction & action invocation (no live NSStatusItem created).
+        var toggleOverlayCount = 0
+        var toggleLockCount = 0
+        var openFullCount = 0
+        var openPrefsCount = 0
+        var quitCount = 0
+
+        let labels = MenuBarLyricsLabels(
+            showFloatingLyrics: "Show Overlay",
+            hideFloatingLyrics: "Hide Overlay",
+            lockClickThrough: "Lock Click-Through",
+            unlockClickThrough: "Unlock Click-Through",
+            openFullLyrics: "Full Lyrics",
+            preferences: "Preferences…",
+            quit: "Quit Lyrift"
+        )
+        let controller = MenuBarLyricsController(
+            maxWidth: 240,
+            state: MenuBarLyricsState(isOverlayVisible: true, isClickThroughLocked: true),
+            labels: labels,
+            actions: MenuBarLyricsActions(
+                onToggleFloatingLyrics: { toggleOverlayCount += 1 },
+                onToggleClickThrough: { toggleLockCount += 1 },
+                onOpenFullLyrics: { openFullCount += 1 },
+                onOpenPreferences: { openPrefsCount += 1 },
+                onQuit: { quitCount += 1 }
+            )
+        )
+        XCTAssertFalse(controller.isStatusItemInstalled)
+
+        let menu1 = controller.makeContextMenu()
+        let actionItems1 = menu1.items.filter { !$0.isSeparatorItem }
+        XCTAssertEqual(actionItems1.map(\.title), [
+            "Hide Overlay",
+            "Unlock Click-Through",
+            "Full Lyrics",
+            "Preferences…",
+            "Quit Lyrift"
+        ])
+        for item in actionItems1 {
+            XCTAssertTrue(item.isEnabled)
+            if let action = item.action {
+                _ = controller.perform(action, with: item)
+            }
+        }
+        XCTAssertEqual(toggleOverlayCount, 1)
+        XCTAssertEqual(toggleLockCount, 1)
+        XCTAssertEqual(openFullCount, 1)
+        XCTAssertEqual(openPrefsCount, 1)
+        XCTAssertEqual(quitCount, 1)
+
+        controller.updateState(MenuBarLyricsState(isOverlayVisible: false, isClickThroughLocked: false))
+        let menu2 = controller.makeContextMenu()
+        let actionItems2 = menu2.items.filter { !$0.isSeparatorItem }
+        XCTAssertEqual(actionItems2[0].title, "Show Overlay")
+        XCTAssertEqual(actionItems2[1].title, "Lock Click-Through")
+        controller.tearDown()
+
+        // 4. AppModel Menu Bar Only mode (isOverlayVisible == false && showInMenuBar == true) & Full Lyrics window.
+        let bridge = MockSpotifyBridge()
+        let track = Track(id: "spotify:track:mb1", name: "Menu Bar Song", artist: "Artist", duration: 120)
+        let doc = LyricsDocument(
+            trackID: track.id,
+            trackName: track.name,
+            artistName: track.artist,
+            provider: .lrclib,
+            kind: .synced,
+            lines: [
+                LyricLine(time: 10.0, text: "Menu bar line 1"),
+                LyricLine(time: 10.09, text: "Menu bar line 2"),
+                LyricLine(time: 30.0, text: "Menu bar line 3")
+            ]
+        )
+        bridge.setSnapshot(PlaybackSnapshot(status: .playing, track: track, position: 10.0, capturedAt: PlaybackClock.now(), isSpotifyRunning: true))
+
+        let model = AppModel(
+            monitor: SpotifyPlaybackMonitor(bridge: bridge),
+            lyricsService: LyricsService(providers: [StubLyricsProvider(id: .lrclib) { _ in doc }], cache: makeLyricsCache()),
+            networkMonitor: MockNetworkMonitor(),
+            userDefaults: makeIsolatedDefaults(),
+            initialUpdateCheckDelayNanoseconds: 3_600_000_000_000
+        )
+        model.settings.autoCheckUpdates = false
+        model.settings.isOverlayVisible = false
+        model.settings.showInMenuBar = true
+
+        var menuBarChangeCallbacks = 0
+        model.onMenuBarLyricsChanged = { menuBarChangeCallbacks += 1 }
+
+        XCTAssertFalse(model.shouldDisplayOverlay)
+        XCTAssertTrue(model.shouldTrackLiveLyrics)
+
+        model.start()
+        defer { model.stop() }
+
+        let advancedInMenuBarOnly = await waitUntil {
+            model.currentFrame.currentIndex == 1 && model.currentMenuBarLyricText == "Menu bar line 2"
+        }
+        XCTAssertTrue(advancedInMenuBarOnly, "Event-driven timer must advance lines in Menu Bar Only mode")
+        XCTAssertFalse(model.shouldDisplayOverlay)
+        XCTAssertTrue(model.isRenderTimerScheduled, "Render timer must stay active in Menu Bar Only mode")
+        XCTAssertGreaterThan(menuBarChangeCallbacks, 0)
+
+        let callbacksBeforeWidthChange = menuBarChangeCallbacks
+        model.settings.menuBarLyricsMaxWidth = 280
+        XCTAssertGreaterThan(menuBarChangeCallbacks, callbacksBeforeWidthChange)
+
+        // Disabling Menu Bar lyrics while overlay & Full Lyrics are off stops timer completely.
+        model.settings.showInMenuBar = false
+        XCTAssertFalse(model.shouldTrackLiveLyrics)
+        XCTAssertFalse(model.isRenderTimerScheduled)
+
+        // Opening Full Lyrics reader re-arms the event-driven timer, and closing stops it again.
+        model.isFullLyricsWindowOpen = true
+        XCTAssertTrue(model.shouldTrackLiveLyrics)
+        XCTAssertTrue(model.isRenderTimerScheduled)
+
+        model.isFullLyricsWindowOpen = false
+        XCTAssertFalse(model.shouldTrackLiveLyrics)
+        XCTAssertFalse(model.isRenderTimerScheduled)
+    }
+
+    // MARK: - 15. Global Offset, Interpolated Time Accessors & Debounced Offset Save
+
+    func testGlobalLyricsOffsetInterpolatedAccessorsAndDebouncedOffsetPersistence() async {
+        let fixedNow = OSAllocatedUnfairLock(initialState: Date(timeIntervalSince1970: 1_700_001_000))
+        let bridge = MockSpotifyBridge()
+        let cache = makeLyricsCache()
+        let track1 = Track(id: "spotify:track:goff1", name: "Offset Track 1", artist: "Artist", duration: 180)
+        let track2 = Track(id: "spotify:track:goff2", name: "Offset Track 2", artist: "Artist", duration: 180)
+
+        let syncedDoc = LyricsDocument(
+            trackID: track1.id,
+            trackName: track1.name,
+            artistName: track1.artist,
+            provider: .lrclib,
+            kind: .synced,
+            lines: [
+                LyricLine(time: 10.0, text: "Line A"),
+                LyricLine(time: 11.0, text: "Line B"),
+                LyricLine(time: 20.0, text: "Line C")
+            ]
+        )
+        let plainDoc = LyricsDocument(
+            trackID: track2.id,
+            trackName: track2.name,
+            artistName: track2.artist,
+            provider: .lrclib,
+            kind: .plain,
+            lines: [],
+            plainText: "Plain only"
+        )
+        let provider = StubLyricsProvider(id: .lrclib) { track in
+            track.id == track1.id ? syncedDoc : plainDoc
+        }
+        let lyricsService = LyricsService(providers: [provider], cache: cache)
+        let monitor = SpotifyPlaybackMonitor(bridge: bridge)
+
+        let t0 = fixedNow.withLock { $0 }
+        bridge.setSnapshot(PlaybackSnapshot(status: .paused, track: track1, position: 10.2, capturedAt: t0, isSpotifyRunning: true))
+
+        let model = AppModel(
+            monitor: monitor,
+            lyricsService: lyricsService,
+            networkMonitor: MockNetworkMonitor(),
+            userDefaults: makeIsolatedDefaults(),
+            offsetSaveDebounceNanoseconds: 300_000_000,
+            initialUpdateCheckDelayNanoseconds: 3_600_000_000_000,
+            now: { fixedNow.withLock { $0 } }
+        )
+        model.settings.autoCheckUpdates = false
+        model.start()
+        defer { model.stop() }
+
+        let loaded1 = await waitUntil { model.lyricsState.document?.trackID == track1.id }
+        XCTAssertTrue(loaded1)
+        XCTAssertTrue(model.canAdjustTimingOffsetInUI)
+        XCTAssertEqual(model.currentFrame.currentLine?.text, "Line A")
+
+        // Global audio offset shifts frame immediately and flows through effectiveLyricsOffset & estimatedEffectiveLyricsTime.
+        model.settings.globalLyricsOffset = 1.0
+        XCTAssertEqual(
+            model.effectiveLyricsOffset,
+            model.userOffset + 1.0 + LyricsSyncEngine.defaultDisplayLeadTime,
+            accuracy: 0.0001
+        )
+        XCTAssertEqual(model.currentFrame.currentLine?.text, "Line B")
+        XCTAssertEqual(model.estimatedPlaybackPosition(at: t0), 10.2, accuracy: 0.001)
+        XCTAssertEqual(
+            model.estimatedEffectiveLyricsTime(at: t0),
+            10.2 + model.effectiveLyricsOffset,
+            accuracy: 0.001
+        )
+
+        model.settings.globalLyricsOffset = -1.0
+        XCTAssertNil(model.currentFrame.currentLine, "Negative global offset shifts back before line 0")
+
+        // Rapid offset steps are debounced (not written immediately to cache).
+        model.adjustOffset(by: 0.1)
+        model.adjustOffset(by: 0.1)
+        model.adjustOffset(by: 0.2)
+        XCTAssertEqual(model.userOffset, 0.4, accuracy: 0.001)
+        let immediateCached = await cache.loadOffset(for: track1)
+        XCTAssertEqual(immediateCached, 0.0, accuracy: 0.001, "Debounced offset must not flush to disk immediately")
+
+        // Track switch BEFORE the 300ms debounce expires MUST flush track1's pending offset!
+        bridge.setSnapshot(PlaybackSnapshot(status: .paused, track: track2, position: 5.0, capturedAt: t0, isSpotifyRunning: true))
+        monitor.refreshNow()
+        let loaded2 = await waitUntil { model.lyricsState.document?.trackID == track2.id }
+        XCTAssertTrue(loaded2)
+        XCTAssertFalse(model.canAdjustTimingOffsetInUI, "Plain lyrics must disable timing offset controls in UI")
+
+        let persistedTrack1 = await waitUntilAsync {
+            abs(await cache.loadOffset(for: track1) - 0.4) < 0.001
+        }
+        XCTAssertTrue(persistedTrack1, "Track switch must flush pending debounced offset save before changing activeTrackKey")
+
+        // stop() BEFORE 300ms debounce expires MUST flush track2's pending offset save too!
+        model.adjustOffset(by: -0.5)
+        XCTAssertEqual(model.userOffset, -0.5, accuracy: 0.001)
+        model.stop()
+
+        let persistedTrack2 = await waitUntilAsync {
+            abs(await cache.loadOffset(for: track2) - (-0.5)) < 0.001
+        }
+        XCTAssertTrue(persistedTrack2, "stop() must flush pending debounced offset save")
+
+        // Also verify natural debounce flush (short 40ms window without manual stop/switch).
+        let bridge2 = MockSpotifyBridge()
+        let cache2 = makeLyricsCache()
+        let track3 = Track(id: "spotify:track:goff3", name: "Natural Debounce Song", artist: "Artist", duration: 180)
+        bridge2.setSnapshot(PlaybackSnapshot(status: .paused, track: track3, position: 5.0, capturedAt: t0, isSpotifyRunning: true))
+        let model2 = AppModel(
+            monitor: SpotifyPlaybackMonitor(bridge: bridge2),
+            lyricsService: LyricsService(providers: [StubLyricsProvider(id: .lrclib) { _ in nil }], cache: cache2),
+            networkMonitor: MockNetworkMonitor(),
+            userDefaults: makeIsolatedDefaults(),
+            offsetSaveDebounceNanoseconds: 40_000_000,
+            initialUpdateCheckDelayNanoseconds: 3_600_000_000_000,
+            now: { fixedNow.withLock { $0 } }
+        )
+        model2.settings.autoCheckUpdates = false
+        model2.start()
+        defer { model2.stop() }
+
+        let gotTrack3 = await waitUntil { model2.snapshot.track?.id == track3.id }
+        XCTAssertTrue(gotTrack3)
+        model2.adjustOffset(by: 0.3)
+        let savedNaturally = await waitUntilAsync {
+            abs(await cache2.loadOffset(for: track3) - 0.3) < 0.001
+        }
+        XCTAssertTrue(savedNaturally, "Debounced offset save must persist automatically after debounce interval")
+    }
+
+    // MARK: - 16. Preference-Aware Cache Reuse
+
+    func testProviderPreferenceChangeReusesCachedResultWithoutForcedNetworkWipe() async {
+        let bridge = MockSpotifyBridge()
+        let cache = makeLyricsCache()
+        let track = Track(id: "spotify:track:pref1", name: "Pref Song", artist: "Artist", duration: 200)
+
+        let lrclibDoc = LyricsDocument(
+            trackID: track.id,
+            trackName: track.name,
+            artistName: track.artist,
+            provider: .lrclib,
+            kind: .synced,
+            lines: [LyricLine(time: 1.0, text: "LRCLIB line")],
+            sourceDuration: 200
+        )
+        let neteaseDoc = LyricsDocument(
+            trackID: track.id,
+            trackName: track.name,
+            artistName: track.artist,
+            provider: .netease,
+            kind: .synced,
+            lines: [LyricLine(time: 1.0, text: "NetEase cached line")],
+            sourceDuration: 200
+        )
+        let kugouDoc = LyricsDocument(
+            trackID: track.id,
+            trackName: track.name,
+            artistName: track.artist,
+            provider: .kugou,
+            kind: .synced,
+            lines: [LyricLine(time: 1.0, text: "Kugou fresh line")],
+            sourceDuration: 200
+        )
+
+        let shouldGateKugou = OSAllocatedUnfairLock(initialState: false)
+        let kugouStarted = AsyncGate()
+        let releaseKugou = AsyncGate()
+
+        let lrclibProvider = StubLyricsProvider(id: .lrclib) { _ in lrclibDoc }
+        let neteaseProvider = StubLyricsProvider(id: .netease) { _ in neteaseDoc }
+        let kugouProvider = StubLyricsProvider(id: .kugou) { _ in
+            if shouldGateKugou.withLock({ $0 }) {
+                kugouStarted.open()
+                await releaseKugou.wait()
+            }
+            return kugouDoc
+        }
+
+        bridge.setSnapshot(PlaybackSnapshot(status: .playing, track: track, position: 2.0, isSpotifyRunning: true))
+
+        let model = AppModel(
+            monitor: SpotifyPlaybackMonitor(bridge: bridge),
+            lyricsService: LyricsService(providers: [lrclibProvider, neteaseProvider, kugouProvider], cache: cache),
+            networkMonitor: MockNetworkMonitor(),
+            userDefaults: makeIsolatedDefaults(),
+            initialUpdateCheckDelayNanoseconds: 3_600_000_000_000
+        )
+        model.settings.autoCheckUpdates = false
+        model.settings.providerPreference = .neteaseFirst
+        model.start()
+        defer {
+            releaseKugou.open()
+            model.stop()
+        }
+
+        // Initial load under `.neteaseFirst` populates the cache with NetEase's synced lyrics.
+        let loadedNetEase = await waitUntil { model.lyricsState == .loaded(neteaseDoc, fromCache: false) }
+        XCTAssertTrue(loadedNetEase)
+        let lrclibCallsBefore = lrclibProvider.callCount
+        let neteaseCallsBefore = neteaseProvider.callCount
+
+        // Switching to `.auto` must reuse the preference-compatible cached NetEase result with ZERO forced network fetch!
+        model.settings.providerPreference = .auto
+        let reusedNetEase = await waitUntil { model.lyricsState == .loaded(neteaseDoc, fromCache: true) }
+        XCTAssertTrue(reusedNetEase, "Preference change should reuse preference-compatible cache hit")
+        XCTAssertEqual(lrclibProvider.callCount, lrclibCallsBefore, "Cache hit must not force an LRCLIB network refetch")
+        XCTAssertEqual(neteaseProvider.callCount, neteaseCallsBefore, "Cache hit must not force a NetEase network refetch")
+
+        // Switching to an incompatible preference (`.kugouFirst`) keeps current lyrics on screen while fetching!
+        shouldGateKugou.withLock { $0 = true }
+        model.settings.providerPreference = .kugouFirst
+        await kugouStarted.wait()
+        XCTAssertEqual(
+            model.lyricsState.document?.provider,
+            .netease,
+            "Current lyrics must remain visible (no flash to .loading) while switching provider preference"
+        )
+        releaseKugou.open()
+        let loadedKugou = await waitUntil { model.lyricsState == .loaded(kugouDoc, fromCache: false) }
+        XCTAssertTrue(loadedKugou)
+    }
+
+    // MARK: - 17. Seek, Local LRC Import/Export, Settings Preview Gating, Cursor Dodge & Onboarding
+
+    func testSeekImportExportLocalLRCSettingsPreviewGatingCursorDodgeAndOnboarding() async throws {
+        let fixedNow = OSAllocatedUnfairLock(initialState: Date(timeIntervalSince1970: 1_700_002_000))
+        let bridge = MockSpotifyBridge()
+        let cache = makeLyricsCache()
+        let localDir = makeTempDir().appendingPathComponent("local-lyrics", isDirectory: true)
+        let track = Track(id: "spotify:track:io1", name: "Seek & LRC Song", artist: "Artist", duration: 120)
+
+        let lyricsService = LyricsService(
+            providers: [StubLyricsProvider(id: .lrclib) { _ in nil }],
+            cache: cache,
+            localLyricsDirectory: localDir
+        )
+        let monitor = SpotifyPlaybackMonitor(bridge: bridge)
+        let defaults = makeIsolatedDefaults()
+
+        bridge.setSnapshot(PlaybackSnapshot(status: .playing, track: track, position: 5.0, capturedAt: fixedNow.withLock { $0 }, isSpotifyRunning: true))
+
+        let model = AppModel(
+            monitor: monitor,
+            lyricsService: lyricsService,
+            networkMonitor: MockNetworkMonitor(),
+            userDefaults: defaults,
+            settingsSaveDebounceNanoseconds: 400_000_000,
+            initialUpdateCheckDelayNanoseconds: 3_600_000_000_000,
+            now: { fixedNow.withLock { $0 } }
+        )
+        model.settings.autoCheckUpdates = false
+        model.start()
+        defer { model.stop() }
+
+        let initialSettled = await waitUntil { model.lyricsState == .notFound }
+        XCTAssertTrue(initialSettled)
+        XCTAssertFalse(model.canExportCurrentLRC)
+
+        // 1. Local .lrc import & export.
+        let sampleLRC = """
+        [ti:Seek & LRC Song]
+        [ar:Artist]
+        [00:05.00]Opening line
+        [00:05.00]开场翻译
+        [00:40.00]Chorus line
+        [01:10.00]Final verse
+        """
+        let importURL = makeTempDir().appendingPathComponent("custom.lrc")
+        try sampleLRC.write(to: importURL, atomically: true, encoding: .utf8)
+
+        let imported = await model.importLocalLRC(from: importURL)
+        XCTAssertTrue(imported)
+        XCTAssertEqual(model.lyricsState.document?.provider, .local)
+        XCTAssertEqual(model.lyricsState.document?.isUserSelected, true)
+        XCTAssertEqual(model.currentFrame.currentLine?.text, "Opening line")
+        XCTAssertEqual(model.hudToast?.text, L10n.Providers.local)
+        XCTAssertTrue(model.canExportCurrentLRC)
+
+        let exportURL = makeTempDir().appendingPathComponent("exported.lrc")
+        XCTAssertTrue(model.exportCurrentLRC(to: exportURL))
+        let exportedText = try String(contentsOf: exportURL, encoding: .utf8)
+        let reparsed = LRCParser.parse(exportedText)
+        XCTAssertEqual(reparsed.lines.map(\.text), ["Opening line", "Chorus line", "Final verse"])
+        XCTAssertEqual(reparsed.lines.first?.translation, "开场翻译")
+
+        // Importing empty file fails cleanly without overwriting current lyrics.
+        let emptyURL = makeTempDir().appendingPathComponent("empty.lrc")
+        try "   \n ".write(to: emptyURL, atomically: true, encoding: .utf8)
+        let emptyImported = await model.importLocalLRC(from: emptyURL)
+        XCTAssertFalse(emptyImported)
+        XCTAssertEqual(model.lyricsState.document?.provider, .local)
+
+        // 2. Optimistic seek(to:) + clamping + bridge forwarding.
+        model.seek(to: 42.0)
+        XCTAssertEqual(model.snapshot.position, 42.0, accuracy: 0.001)
+        XCTAssertEqual(model.estimatedPlaybackPosition(at: fixedNow.withLock { $0 }), 42.0, accuracy: 0.001)
+        XCTAssertEqual(model.currentFrame.currentLine?.text, "Chorus line")
+
+        model.seek(to: -10.0)
+        XCTAssertEqual(model.snapshot.position, 0.0, accuracy: 0.001)
+
+        model.seek(to: 999.0)
+        XCTAssertEqual(model.snapshot.position, 120.0, accuracy: 0.001)
+
+        let seekForwarded = await waitUntil { bridge.recordedSeekPositions.count == 3 }
+        XCTAssertTrue(seekForwarded)
+        XCTAssertEqual(bridge.recordedSeekPositions[0], 42.0, accuracy: 0.001)
+        XCTAssertEqual(bridge.recordedSeekPositions[1], 0.0, accuracy: 0.001)
+        XCTAssertEqual(bridge.recordedSeekPositions[2], 120.0, accuracy: 0.001)
+
+        // Bridge error dismissal.
+        bridge.setControlErrors(seek: SpotifyBridgeError.scriptExecutionFailed("Seek failed"))
+        model.seek(to: 10.0)
+        let gotSeekErr = await waitUntil { model.lastBridgeError?.contains("Seek failed") == true }
+        XCTAssertTrue(gotSeekErr)
+        model.dismissBridgeError()
+        XCTAssertNil(model.lastBridgeError)
+
+        // 3. Smart Cursor Dodge auto-reset on interactive mode & hidden overlay.
+        XCTAssertTrue(model.isBaseOverlayVisible)
+        XCTAssertFalse(model.isInteractiveMode)
+        model.isCursorDodging = true
+        XCTAssertTrue(model.isCursorDodging)
+
+        model.isOptionKeyPressed = true
+        XCTAssertTrue(model.isInteractiveMode)
+        XCTAssertFalse(model.isCursorDodging, "Entering interactive mode must auto-reset isCursorDodging")
+        model.isOptionKeyPressed = false
+
+        model.isCursorDodging = true
+        XCTAssertTrue(model.isCursorDodging)
+        model.settings.isOverlayVisible = false
+        XCTAssertFalse(model.isBaseOverlayVisible)
+        XCTAssertFalse(model.isCursorDodging, "Hiding overlay must auto-reset isCursorDodging")
+
+        // 4. settingsForceOverlayPreview gating for Settings tabs.
+        var visibilityCallbacks = 0
+        model.onOverlayVisibilityNeeded = { visibilityCallbacks += 1 }
+        model.isSettingsWindowOpen = true
+        XCTAssertTrue(model.settingsForceOverlayPreview)
+        XCTAssertTrue(model.shouldDisplayOverlay, "Settings preview force-shows hidden overlay while preview is enabled")
+
+        let callbacksBeforePreviewOff = visibilityCallbacks
+        model.settingsForceOverlayPreview = false
+        XCTAssertFalse(model.shouldDisplayOverlay, "General tab (settingsForceOverlayPreview == false) must not force-pop hidden overlay")
+        XCTAssertFalse(model.isRenderTimerScheduled)
+        XCTAssertGreaterThan(visibilityCallbacks, callbacksBeforePreviewOff)
+        model.isSettingsWindowOpen = false
+
+        // 5. Onboarding callbacks & immediate synchronous persistence.
+        var onboardingOpened = 0
+        model.onOpenOnboarding = { onboardingOpened += 1 }
+        model.openOnboardingWindow()
+        XCTAssertEqual(onboardingOpened, 1)
+
+        XCTAssertFalse(model.settings.hasCompletedOnboarding)
+        model.completeOnboarding()
+        XCTAssertTrue(model.settings.hasCompletedOnboarding)
+        XCTAssertTrue(
+            AppSettings.load(from: defaults).hasCompletedOnboarding,
+            "completeOnboarding() must flush settings immediately to UserDefaults"
+        )
+    }
+
+    // MARK: - 18. UpdateController Post-Failure Late Progress Regression
+
+    func testUpdateControllerPostFailureLateProgressNeverOverwritesFailedState() async {
+        let archToken = UpdateArchitecture.current.rawValue
+        let dmgURL = URL(string: "https://github.com/JoyceMkm/Lyrift/releases/download/v0.4.0/Lyrift-0.4.0-\(archToken).dmg")!
+        let shaURL = URL(string: "https://github.com/JoyceMkm/Lyrift/releases/download/v0.4.0/Lyrift-0.4.0-\(archToken).dmg.sha256")!
+        let release = ReleaseInfo(
+            tagName: "v0.4.0",
+            version: SemanticVersion(major: 0, minor: 4, patch: 0),
+            title: "Lyrift 0.4.0",
+            notes: "",
+            htmlURL: URL(string: "https://github.com/JoyceMkm/Lyrift/releases/tag/v0.4.0")!,
+            dmgDownloadURL: dmgURL,
+            dmgFileName: "Lyrift-0.4.0-\(archToken).dmg",
+            sha256DownloadURL: shaURL,
+            publishedAt: nil
+        )
+
+        // Multi-chunk DMG payload (64KB -> ~64 `didWriteData` progress callbacks!) followed by a
+        // SHA256 HTTP 500 failure so late `.downloading` / `.verifying` MainActor stage tasks race with `.failed`.
+        let payload = Data(repeating: 0x5A, count: 64 * 1024)
+        let session = makeMockURLSession { request in
+            let url = request.url!
+            if url.path.hasSuffix(".dmg") {
+                let resp = HTTPURLResponse(
+                    url: url,
+                    statusCode: 200,
+                    httpVersion: "HTTP/1.1",
+                    headerFields: ["Content-Length": "\(payload.count)"]
+                )!
+                return (resp, payload)
+            }
+            let resp = HTTPURLResponse(url: url, statusCode: 500, httpVersion: "HTTP/1.1", headerFields: nil)!
+            return (resp, Data("checksum unavailable".utf8))
+        }
+
+        let dummyApp = makeTempDir().appendingPathComponent("Lyrift.app", isDirectory: true)
+        try? FileManager.default.createDirectory(at: dummyApp, withIntermediateDirectories: true)
+
+        let controller = UpdateController(
+            service: UpdateService(session: session),
+            installer: UpdateInstaller(session: session, publicKeyBase64: nil),
+            currentVersionProvider: { SemanticVersion(major: 0, minor: 1, patch: 0) },
+            targetAppURL: dummyApp,
+            initialCheckDelayNanoseconds: 3_600_000_000_000,
+            checkIntervalNanoseconds: 3_600_000_000_000,
+            terminateApp: {},
+            openURL: { _ in }
+        )
+
+        controller.install(release)
+        let enteredFailed = await waitUntil {
+            if case .failed = controller.state { return true }
+            return false
+        }
+        XCTAssertTrue(enteredFailed, "Checksum HTTP 500 must transition UpdateController to .failed")
+
+        // Drain any late-queued MainActor progress/verifying tasks and verify `.failed` is never overwritten.
+        try? await Task.sleep(nanoseconds: 120_000_000)
+        if case .failed = controller.state {
+            // Expected: late stage updates must not clobber `.failed` back to `.installing`.
+        } else {
+            XCTFail("Late progress/stage update overwrote .failed state with \(controller.state)")
+        }
+    }
+
+    // MARK: - 19. Wave 1/2 Bilingual L10n & Design Helpers
+
+    func testWave1AndWave2BilingualLocalizationAndDesignHelpers() {
+        func containsCJK(_ text: String) -> Bool {
+            text.unicodeScalars.contains { scalar in
+                (0x4E00...0x9FFF).contains(scalar.value)
+            }
+        }
+
+        func collectWave12Strings() -> [String] {
+            [
+                L10n.Providers.local,
+                L10n.Presets.lightFrostedTitle,
+                L10n.Presets.lightFrostedSubtitle,
+                L10n.MenuBar.restoreAutomaticLyricsHelp,
+                L10n.MenuBar.tagManual,
+                L10n.MenuBar.tagPlain,
+                L10n.MenuBar.tagKaraoke,
+                L10n.MenuBar.tagRomaji,
+                L10n.MenuBar.fullLyricsButton,
+                L10n.MenuBar.importLRCButton,
+                L10n.MenuBar.exportLRCButton,
+                L10n.MenuBar.durationMismatchWarning(7),
+                L10n.Settings.showRomanization,
+                L10n.Settings.karaokeHighlight,
+                L10n.Settings.fadeOnHover,
+                L10n.Settings.fadeOnHoverHint,
+                L10n.Settings.hoverOpacity,
+                L10n.Settings.showInMenuBar,
+                L10n.Settings.menuBarMaxWidth,
+                L10n.Settings.globalOffset,
+                L10n.Settings.globalOffsetHint,
+                L10n.Settings.globalHotkeys,
+                L10n.Settings.globalHotkeysHint,
+                L10n.Settings.hotkeyToggleOverlay,
+                L10n.Settings.hotkeyToggleLock,
+                L10n.Settings.hotkeyOffsetAdjust,
+                L10n.Settings.hotkeyFullLyrics,
+                L10n.Settings.shortcutSettingsTabs,
+                L10n.FullLyrics.windowTitle,
+                L10n.FullLyrics.syncToCurrent,
+                L10n.FullLyrics.clickToSeekHint,
+                L10n.FullLyrics.copyAll,
+                L10n.FullLyrics.copiedToast,
+                L10n.FullLyrics.emptyTitle,
+                L10n.Onboarding.windowTitle,
+                L10n.Onboarding.subtitle,
+                L10n.Onboarding.stepPermissionTitle,
+                L10n.Onboarding.stepPermissionDesc,
+                L10n.Onboarding.stepHoverTitle,
+                L10n.Onboarding.stepHoverDesc,
+                L10n.Onboarding.stepHotkeyTitle,
+                L10n.Onboarding.stepHotkeyDesc,
+                L10n.Onboarding.getStartedButton,
+                PlaybackProgressMicroBar.accessibilityLabelText()
+            ]
+        }
+
+        let enStrings = L10n.withLanguage(.english) { collectWave12Strings() }
+        let zhStrings = L10n.withLanguage(.simplifiedChinese) { collectWave12Strings() }
+
+        XCTAssertEqual(enStrings.count, zhStrings.count)
+        for (en, zh) in zip(enStrings, zhStrings) {
+            XCTAssertFalse(en.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            XCTAssertFalse(zh.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            XCTAssertFalse(containsCJK(en), "English Wave 1/2 string must not contain CJK: '\(en)'")
+            XCTAssertTrue(containsCJK(zh), "Simplified Chinese Wave 1/2 string must contain CJK: '\(zh)'")
+            XCTAssertNotEqual(en, zh)
+        }
+
+        // VoiceOver progress value formatting.
+        XCTAssertEqual(
+            L10n.withLanguage(.english) { PlaybackProgressMicroBar.accessibilityValueText(position: 65, duration: 200) },
+            "1:05 of 3:20"
+        )
+        XCTAssertEqual(
+            L10n.withLanguage(.simplifiedChinese) { PlaybackProgressMicroBar.accessibilityValueText(position: 65, duration: 200) },
+            "1:05 / 3:20"
+        )
+
+        // LyriftGlassPillSurface rim attenuation & darkOnLight control tone.
+        XCTAssertEqual(LyriftGlassPillSurface.rimAttenuation(for: 0.68), 1.0, accuracy: 0.0001)
+        XCTAssertEqual(LyriftGlassPillSurface.rimAttenuation(for: 0.35), 1.0, accuracy: 0.0001)
+        XCTAssertLessThan(LyriftGlassPillSurface.rimAttenuation(for: 0.20), 0.60)
+        XCTAssertGreaterThan(LyriftGlassPillSurface.rimAttenuation(for: 0.20), 0.50)
+        XCTAssertEqual(LyriftGlassPillSurface.rimAttenuation(for: 0.0), 0.0, accuracy: 0.0001)
+        XCTAssertEqual(LyriftControlTone.darkOnLight, .darkOnLight)
     }
 }
